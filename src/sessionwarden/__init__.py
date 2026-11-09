@@ -4,6 +4,7 @@ Only the core is re-exported here; the SQLAlchemy integration is imported from
 sessionwarden.sqlalchemy, so importing sessionwarden never pulls in SQLAlchemy.
 """
 
+from sessionwarden.emails import is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthError,
@@ -24,4 +25,6 @@ __all__ = [
     "InvalidToken",
     "SessionNotFound",
     "SessionRevocationReason",
+    "is_supported_email",
+    "normalize_email",
 ]
