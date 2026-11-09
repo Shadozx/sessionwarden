@@ -1,0 +1,97 @@
+"""Settings the application passes to the library, checked once when the config is created."""
+
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+FORBIDDEN_SECRETS = frozenset({"", "changeme", "secret"})
+MIN_SECRET_LENGTH = 32
+
+# Every key must differ from the keys listed before it, so one leaked or reused value
+# never serves two purposes
+KEY_FIELD_NAMES = ("secret_key", "refresh_hmac_key", "refresh_secret_key", "email_fingerprint_key")
+
+# HMAC only: asymmetric algorithms need a key pair and come with token checks shared
+# between services
+ALLOWED_JWT_ALGORITHMS = ("HS256", "HS384", "HS512")
+
+DEFAULT_MIN_PASSWORD_LENGTH = 15
+MIN_PASSWORD_LENGTH_FLOOR = 8
+MAX_PASSWORD_LENGTH = 128
+
+LIFETIME_FIELD_NAMES = ("access_token_ttl", "session_idle_ttl", "session_max_ttl")
+
+
+@dataclass(frozen=True, kw_only=True)
+class AuthConfig:
+    # Kept out of repr, so a logged config or a traceback never shows a key
+    secret_key: str = field(repr=False)
+    refresh_hmac_key: str = field(repr=False)
+    refresh_secret_key: str = field(repr=False)
+    email_fingerprint_key: str = field(repr=False)
+
+    issuer: str
+    audience: str
+    jwt_algorithm: str = "HS256"
+
+    access_token_ttl: timedelta = timedelta(minutes=15)
+    session_idle_ttl: timedelta = timedelta(days=30)
+    session_max_ttl: timedelta = timedelta(days=90)
+    refresh_reuse_grace: timedelta = timedelta(seconds=30)
+
+    min_password_length: int = DEFAULT_MIN_PASSWORD_LENGTH
+    mfa_required: bool = False
+
+    def __post_init__(self) -> None:
+        self._check_keys()
+        self._check_jwt_claims()
+        self._check_jwt_algorithm()
+        self._check_lifetimes()
+        self._check_min_password_length()
+
+    def _check_keys(self) -> None:
+        for index, name in enumerate(KEY_FIELD_NAMES):
+            value = getattr(self, name)
+            if value.strip().lower() in FORBIDDEN_SECRETS:
+                raise ValueError(f"{name} is a placeholder or empty.")
+            if len(value) < MIN_SECRET_LENGTH:
+                raise ValueError(f"{name} must be at least {MIN_SECRET_LENGTH} characters.")
+            # The comparison is exact: it catches a copied key, not a similar one
+            for earlier_name in KEY_FIELD_NAMES[:index]:
+                if value == getattr(self, earlier_name):
+                    raise ValueError(f"{name} must differ from {earlier_name}.")
+
+    def _check_jwt_claims(self) -> None:
+        # Compared with the token claim as is: edge whitespace is rejected rather than trimmed,
+        # so every service reads the same value
+        for name in ("issuer", "audience"):
+            value = getattr(self, name)
+            if not value.strip():
+                raise ValueError(f"{name} must not be empty.")
+            if value != value.strip():
+                raise ValueError(f"{name} must not start or end with whitespace.")
+
+    def _check_jwt_algorithm(self) -> None:
+        if self.jwt_algorithm not in ALLOWED_JWT_ALGORITHMS:
+            allowed = ", ".join(ALLOWED_JWT_ALGORITHMS)
+            raise ValueError(f"jwt_algorithm must be one of {allowed}.")
+
+    def _check_lifetimes(self) -> None:
+        for name in LIFETIME_FIELD_NAMES:
+            if getattr(self, name) <= timedelta(0):
+                raise ValueError(f"{name} must be positive.")
+        if self.refresh_reuse_grace < timedelta(0):
+            raise ValueError("refresh_reuse_grace must not be negative.")
+        if self.session_idle_ttl > self.session_max_ttl:
+            raise ValueError("session_idle_ttl must not exceed session_max_ttl.")
+
+    def _check_min_password_length(self) -> None:
+        if self.min_password_length < MIN_PASSWORD_LENGTH_FLOOR:
+            raise ValueError(f"min_password_length must be at least {MIN_PASSWORD_LENGTH_FLOOR}.")
+        if self.min_password_length > MAX_PASSWORD_LENGTH:
+            raise ValueError(f"min_password_length must not exceed {MAX_PASSWORD_LENGTH}.")
+        # A shorter minimum is acceptable only when a second factor protects the account
+        if self.min_password_length < DEFAULT_MIN_PASSWORD_LENGTH and not self.mfa_required:
+            raise ValueError(
+                f"min_password_length below {DEFAULT_MIN_PASSWORD_LENGTH} "
+                "requires mfa_required=True."
+            )

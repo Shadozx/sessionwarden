@@ -4,6 +4,7 @@ Only the core is re-exported here; the SQLAlchemy integration is imported from
 sessionwarden.sqlalchemy, so importing sessionwarden never pulls in SQLAlchemy.
 """
 
+from sessionwarden.config import MAX_PASSWORD_LENGTH, AuthConfig
 from sessionwarden.emails import is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
@@ -17,6 +18,8 @@ from sessionwarden.errors import (
 )
 
 __all__ = [
+    "MAX_PASSWORD_LENGTH",
+    "AuthConfig",
     "AuthError",
     "AuthServiceBusy",
     "CurrentPasswordIncorrect",
