@@ -1,0 +1,144 @@
+import asyncio
+import unicodedata
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Lock
+from typing import Protocol, TypeVar
+
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+
+from sessionwarden.errors import AuthServiceBusy
+
+T = TypeVar("T")
+
+# Default Argon2 cost parameters, written down so that a new argon2-cffi release cannot change
+# them unnoticed. The values are the defaults of argon2-cffi 25.1.0 (the RFC 9106 "low memory"
+# profile). Changing any of them makes needs_rehash report every stored hash as outdated.
+# The memory cost also sets the memory budget of every hashing worker.
+ARGON2_TIME_COST = 3
+ARGON2_MEMORY_COST_KIB = 65536
+ARGON2_PARALLELISM = 4
+
+# Part of the hash format rather than a cost setting, so not configurable
+ARGON2_HASH_LENGTH_BYTES = 32
+ARGON2_SALT_LENGTH_BYTES = 16
+ARGON2_TYPE = Type.ID
+
+DUMMY_PASSWORD = "dummy-password-never-matched"
+
+
+def normalize_password(password: str) -> str:
+    """Canonical Unicode form of a password, used both to hash it and to verify it."""
+
+    return unicodedata.normalize("NFC", password)
+
+
+class PasswordBackend(Protocol):
+    def hash(self, password: str) -> str: ...
+
+    def verify(self, hash: str, password: str) -> bool: ...
+
+    def check_needs_rehash(self, hash: str) -> bool: ...
+
+
+class Argon2Hasher:
+    """Run Argon2 in a worker pool with a limit on unfinished tasks.
+
+    Passwords are normalized to NFC before hashing and verifying, so an application cannot
+    forget to do it. Cancelled work items remain in the executor queue until a worker skips
+    them (roughly 2 KB each, depending on Python and captured objects). concurrency bounds
+    concurrent Argon2 memory, not the total memory retained by cancelled queue entries.
+    """
+
+    def __init__(
+        self,
+        *,
+        concurrency: int,
+        max_queue: int,
+        time_cost: int = ARGON2_TIME_COST,
+        memory_cost_kib: int = ARGON2_MEMORY_COST_KIB,
+        parallelism: int = ARGON2_PARALLELISM,
+        backend: PasswordBackend | None = None,
+    ):
+        if concurrency <= 0:
+            raise ValueError("concurrency must be greater than zero")
+        if max_queue < 0:
+            raise ValueError("max_queue must not be negative")
+
+        self._backend: PasswordBackend = (
+            backend
+            if backend is not None
+            else PasswordHasher(
+                time_cost=time_cost,
+                memory_cost=memory_cost_kib,
+                parallelism=parallelism,
+                hash_len=ARGON2_HASH_LENGTH_BYTES,
+                salt_len=ARGON2_SALT_LENGTH_BYTES,
+                type=ARGON2_TYPE,
+            )
+        )
+        # Computed from this backend rather than hardcoded: a fixed hash would keep the parameters
+        # it was made with, and a failed login for an unknown email would stop costing the same.
+        self._dummy_password_hash = self._backend.hash(DUMMY_PASSWORD)
+        self._executor = ThreadPoolExecutor(
+            max_workers=concurrency, thread_name_prefix="password-hash"
+        )
+        self._capacity = concurrency + max_queue
+        self._pending_count = 0
+        self._lock = Lock()
+
+    async def hash(self, password: str) -> str:
+        return await self._run(partial(self._hash_password, normalize_password(password)))
+
+    async def verify(self, plain_password: str, hashed_password: str) -> bool:
+        return await self._run(
+            partial(self._verify_password, normalize_password(plain_password), hashed_password)
+        )
+
+    async def verify_dummy(self, plain_password: str) -> bool:
+        return await self.verify(plain_password, self._dummy_password_hash)
+
+    def needs_rehash(self, hashed_password: str) -> bool:
+        # Only parses the hash string and compares parameters, no Argon2 runs, so it stays
+        # out of the worker pool and cannot hit a full queue.
+        return self._backend.check_needs_rehash(hashed_password)
+
+    async def _run(self, operation: Callable[[], T]) -> T:
+        with self._lock:
+            if self._pending_count >= self._capacity:
+                raise AuthServiceBusy(self._pending_count)
+            self._pending_count += 1
+
+        try:
+            concurrent_future = self._executor.submit(operation)
+        except BaseException:
+            self._release_slot()
+            raise
+
+        # A completed future invokes this immediately, so registration must be outside the lock.
+        concurrent_future.add_done_callback(lambda _: self._release_slot())
+        try:
+            return await asyncio.wrap_future(concurrent_future)
+        except asyncio.CancelledError:
+            # wrap_future forwards cancellation on a later event-loop iteration. Cancel here
+            # to release a queued slot synchronously; running work keeps its slot until done.
+            concurrent_future.cancel()
+            raise
+
+    def _release_slot(self) -> None:
+        with self._lock:
+            self._pending_count -= 1
+
+    def _hash_password(self, password: str) -> str:
+        return self._backend.hash(password)
+
+    def _verify_password(self, plain_password: str, hashed_password: str) -> bool:
+        try:
+            return self._backend.verify(hashed_password, plain_password)
+        except (VerifyMismatchError, InvalidHashError):
+            return False
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=True)

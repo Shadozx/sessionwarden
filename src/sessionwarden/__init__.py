@@ -16,9 +16,11 @@ from sessionwarden.errors import (
     InvalidToken,
     SessionNotFound,
 )
+from sessionwarden.passwords import Argon2Hasher, normalize_password
 
 __all__ = [
     "MAX_PASSWORD_LENGTH",
+    "Argon2Hasher",
     "AuthConfig",
     "AuthError",
     "AuthServiceBusy",
@@ -30,4 +32,5 @@ __all__ = [
     "SessionRevocationReason",
     "is_supported_email",
     "normalize_email",
+    "normalize_password",
 ]

@@ -1,0 +1,419 @@
+import asyncio
+import unicodedata
+from concurrent.futures import Future
+from threading import Event, Lock, get_ident
+from unittest.mock import patch
+
+import pytest
+from argon2 import Parameters, PasswordHasher, extract_parameters, profiles
+from argon2.low_level import ARGON2_VERSION
+from pytest_mock import MockerFixture
+
+from sessionwarden.errors import AuthServiceBusy
+from sessionwarden.passwords import (
+    ARGON2_HASH_LENGTH_BYTES,
+    ARGON2_MEMORY_COST_KIB,
+    ARGON2_PARALLELISM,
+    ARGON2_SALT_LENGTH_BYTES,
+    ARGON2_TIME_COST,
+    ARGON2_TYPE,
+    Argon2Hasher,
+    normalize_password,
+)
+
+TEST_PASSWORD = "test-password"
+TEST_PASSWORD_HASH = "test-password-hash"
+WRONG_PASSWORD = "wrong-password"
+INVALID_PASSWORD_HASH = "invalid-hash"
+WORKER_TIMEOUT_SECONDS = 5
+
+EXPECTED_ARGON2_TIME_COST = 3
+EXPECTED_ARGON2_MEMORY_COST_KIB = 65536
+EXPECTED_ARGON2_PARALLELISM = 4
+CUSTOM_TIME_COST = EXPECTED_ARGON2_TIME_COST + 1
+
+OUTDATED_PARAMETERS = profiles.CHEAPEST
+# Made by argon2-cffi 25.1.0 with its defaults, before the parameters were written down
+LIBRARY_DEFAULT_PASSWORD_HASH = (
+    "$argon2id$v=19$m=65536,t=3,p=4$xTG0jtSXBo1s0zjGzMVedA$"
+    "ML4R668SfdHu81x70RhEapqM+lwTVI3Y+5hDg8VwToI"
+)
+# Made once by the hasher this module was extracted from, so passwords stored
+# before the extraction keep working and are not rehashed
+ORIGINAL_PASSWORD = "compatibility-vector-password"
+ORIGINAL_PASSWORD_HASH = (
+    "$argon2id$v=19$m=65536,t=3,p=4$FUq5iG/1s8u1ZiRwif6Grg$"
+    "HFfw6qwYsW90NyF9RJ+hiolGXyOhMAbmqnihRFe9TOA"
+)
+
+# "é" as one code point and as "e" followed by a combining acute accent
+COMPOSED_PASSWORD = "passéword"
+DECOMPOSED_PASSWORD = "passéword"
+
+
+class BlockingPasswordBackend:
+    def __init__(self, concurrency: int):
+        self.concurrency = concurrency
+        self.release = Event()
+        self.started = Event()
+        self.lock = Lock()
+        self.passwords: list[str] = []
+        self.thread_ids: list[int] = []
+        self.active = 0
+        self.max_active = 0
+
+    def hash(self, password: str) -> str:
+        with self.lock:
+            self.passwords.append(password)
+            self.thread_ids.append(get_ident())
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            if self.active == self.concurrency:
+                self.started.set()
+        try:
+            if not self.release.wait(WORKER_TIMEOUT_SECONDS):
+                raise TimeoutError("Test did not release the password worker")
+            return TEST_PASSWORD_HASH
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def verify(self, hash: str, password: str) -> bool:
+        return self.hash(password) == hash
+
+    def check_needs_rehash(self, hash: str) -> bool:
+        return False
+
+
+@pytest.fixture
+def hasher_factory():
+    hashers = []
+
+    def factory(*, concurrency=1, max_queue=0, backend=None, **cost_parameters):
+        if isinstance(backend, BlockingPasswordBackend):
+            # The constructor hashes a dummy password at once, and a blocking backend would
+            # hang there
+            with patch.object(backend, "hash", return_value=TEST_PASSWORD_HASH):
+                hasher = Argon2Hasher(concurrency=concurrency, max_queue=max_queue, backend=backend)
+        else:
+            hasher = Argon2Hasher(
+                concurrency=concurrency, max_queue=max_queue, backend=backend, **cost_parameters
+            )
+        hashers.append((hasher, backend))
+        return hasher
+
+    yield factory
+
+    for hasher, backend in hashers:
+        if isinstance(backend, BlockingPasswordBackend):
+            backend.release.set()
+        hasher.shutdown()
+
+
+async def wait_for_workers(backend: BlockingPasswordBackend) -> None:
+    assert await asyncio.to_thread(backend.started.wait, WORKER_TIMEOUT_SECONDS)
+
+
+class TestNormalizePassword:
+    def test_normalize_password_decomposed_password_returns_composed_password(self):
+        assert normalize_password(DECOMPOSED_PASSWORD) == COMPOSED_PASSWORD
+
+    def test_normalize_password_composed_password_returns_same_password(self):
+        assert normalize_password(COMPOSED_PASSWORD) == COMPOSED_PASSWORD
+
+    def test_normalize_password_returns_nfc_form(self):
+        assert unicodedata.is_normalized("NFC", normalize_password(DECOMPOSED_PASSWORD))
+
+
+class TestArgon2Hasher:
+    class TestInit:
+        @pytest.mark.parametrize(
+            ("concurrency", "max_queue"),
+            [
+                pytest.param(0, 0, id="zero_concurrency"),
+                pytest.param(-1, 0, id="negative_concurrency"),
+                pytest.param(1, -1, id="negative_max_queue"),
+            ],
+        )
+        def test_init_invalid_limits_raises_value_error(self, concurrency, max_queue):
+            with pytest.raises(ValueError):
+                Argon2Hasher(concurrency=concurrency, max_queue=max_queue)
+
+        def test_init_default_cost_parameters_match_pinned_values(self):
+            assert ARGON2_TIME_COST == EXPECTED_ARGON2_TIME_COST
+            assert ARGON2_MEMORY_COST_KIB == EXPECTED_ARGON2_MEMORY_COST_KIB
+            assert ARGON2_PARALLELISM == EXPECTED_ARGON2_PARALLELISM
+
+    class TestHash:
+        async def test_hash_returns_hash_with_pinned_parameters(self, hasher_factory):
+            hasher = hasher_factory()
+            expected_parameters = Parameters(
+                type=ARGON2_TYPE,
+                version=ARGON2_VERSION,
+                salt_len=ARGON2_SALT_LENGTH_BYTES,
+                hash_len=ARGON2_HASH_LENGTH_BYTES,
+                time_cost=ARGON2_TIME_COST,
+                memory_cost=ARGON2_MEMORY_COST_KIB,
+                parallelism=ARGON2_PARALLELISM,
+            )
+
+            hashed_password = await hasher.hash(TEST_PASSWORD)
+
+            assert extract_parameters(hashed_password) == expected_parameters
+
+        async def test_hash_custom_time_cost_returns_hash_with_custom_time_cost(
+            self, hasher_factory
+        ):
+            hasher = hasher_factory(time_cost=CUSTOM_TIME_COST)
+
+            hashed_password = await hasher.hash(TEST_PASSWORD)
+
+            assert extract_parameters(hashed_password).time_cost == CUSTOM_TIME_COST
+
+        async def test_hash_decomposed_password_hashes_composed_password(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            backend = mocker.Mock()
+            backend.hash.return_value = TEST_PASSWORD_HASH
+            hasher = hasher_factory(backend=backend)
+            backend.hash.reset_mock()
+
+            await hasher.hash(DECOMPOSED_PASSWORD)
+
+            backend.hash.assert_called_once_with(COMPOSED_PASSWORD)
+
+    class TestVerify:
+        async def test_verify_round_trip_returns_true_only_for_match(self, hasher_factory):
+            hasher = hasher_factory()
+
+            hashed_password = await hasher.hash(TEST_PASSWORD)
+
+            assert hashed_password != TEST_PASSWORD
+            assert await hasher.verify(TEST_PASSWORD, hashed_password)
+            assert not await hasher.verify(WRONG_PASSWORD, hashed_password)
+            assert not await hasher.verify(TEST_PASSWORD, INVALID_PASSWORD_HASH)
+
+        @pytest.mark.parametrize(
+            ("hashed_form", "verified_form"),
+            [
+                pytest.param(DECOMPOSED_PASSWORD, COMPOSED_PASSWORD, id="hashed_decomposed"),
+                pytest.param(COMPOSED_PASSWORD, DECOMPOSED_PASSWORD, id="verified_decomposed"),
+            ],
+        )
+        async def test_verify_other_normalization_form_returns_true(
+            self, hasher_factory, hashed_form: str, verified_form: str
+        ):
+            hasher = hasher_factory()
+
+            hashed_password = await hasher.hash(hashed_form)
+
+            assert await hasher.verify(verified_form, hashed_password)
+
+        async def test_verify_original_hash_returns_true_only_for_match(self, hasher_factory):
+            hasher = hasher_factory()
+
+            assert await hasher.verify(ORIGINAL_PASSWORD, ORIGINAL_PASSWORD_HASH)
+            assert not await hasher.verify(WRONG_PASSWORD, ORIGINAL_PASSWORD_HASH)
+
+    class TestVerifyDummy:
+        async def test_verify_dummy_any_password_returns_false(self, hasher_factory):
+            hasher = hasher_factory()
+
+            assert not await hasher.verify_dummy(TEST_PASSWORD)
+
+        async def test_verify_dummy_uses_backend_hash(self, hasher_factory, mocker: MockerFixture):
+            backend = mocker.Mock()
+            backend.hash.return_value = TEST_PASSWORD_HASH
+            backend.verify.return_value = False
+            hasher = hasher_factory(backend=backend)
+
+            assert not await hasher.verify_dummy(TEST_PASSWORD)
+
+            backend.hash.assert_called_once()
+            backend.verify.assert_called_once_with(TEST_PASSWORD_HASH, TEST_PASSWORD)
+
+    class TestNeedsRehash:
+        async def test_needs_rehash_fresh_hash_returns_false(self, hasher_factory):
+            hasher = hasher_factory()
+
+            hashed_password = await hasher.hash(TEST_PASSWORD)
+
+            assert hasher.needs_rehash(hashed_password) is False
+
+        async def test_needs_rehash_outdated_hash_returns_true(self, hasher_factory):
+            hasher = hasher_factory()
+            outdated_hashed_password = PasswordHasher.from_parameters(OUTDATED_PARAMETERS).hash(
+                TEST_PASSWORD
+            )
+
+            assert hasher.needs_rehash(outdated_hashed_password) is True
+
+        def test_needs_rehash_library_default_hash_returns_false(self, hasher_factory):
+            hasher = hasher_factory()
+
+            assert hasher.needs_rehash(LIBRARY_DEFAULT_PASSWORD_HASH) is False
+
+        def test_needs_rehash_original_hash_returns_false(self, hasher_factory):
+            hasher = hasher_factory()
+
+            assert hasher.needs_rehash(ORIGINAL_PASSWORD_HASH) is False
+
+        def test_needs_rehash_custom_time_cost_default_hash_returns_true(self, hasher_factory):
+            hasher = hasher_factory(time_cost=CUSTOM_TIME_COST)
+
+            assert hasher.needs_rehash(ORIGINAL_PASSWORD_HASH) is True
+
+    class TestRun:
+        async def test_run_argon2_error_releases_hash_slot(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            backend = mocker.Mock()
+            error = RuntimeError("Backend failed")
+            hasher = hasher_factory(backend=backend)
+            backend.hash.side_effect = error
+
+            with pytest.raises(RuntimeError) as exc_info:
+                await hasher.hash(TEST_PASSWORD)
+
+            assert exc_info.value is error
+            # The hasher has a single slot, so the next hash runs only if the failed one
+            # released it
+            backend.hash.side_effect = None
+            backend.hash.return_value = TEST_PASSWORD_HASH
+            assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
+
+        @pytest.mark.parametrize("operation", ["hash", "verify_dummy"])
+        async def test_run_all_hash_slots_taken_raises_auth_service_busy(
+            self, hasher_factory, operation
+        ):
+            concurrency = 2
+            max_queue = 2
+            capacity = concurrency + max_queue
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            tasks = [asyncio.create_task(hasher.hash(TEST_PASSWORD)) for _ in range(concurrency)]
+            try:
+                await wait_for_workers(backend)
+                tasks.extend(
+                    asyncio.create_task(hasher.verify(TEST_PASSWORD, TEST_PASSWORD_HASH))
+                    for _ in range(max_queue)
+                )
+                await asyncio.sleep(0)
+
+                with pytest.raises(AuthServiceBusy) as exc_info:
+                    await getattr(hasher, operation)(TEST_PASSWORD)
+
+                assert exc_info.value.pending_count == capacity
+                assert backend.max_active == concurrency
+                assert get_ident() not in backend.thread_ids
+                assert not backend.release.is_set()
+            finally:
+                backend.release.set()
+                results = await asyncio.gather(*tasks)
+
+            assert results == [TEST_PASSWORD_HASH] * concurrency + [True] * max_queue
+
+        async def test_run_cancelled_running_hash_keeps_slot_until_finished(self, hasher_factory):
+            concurrency = 2
+            max_queue = 1
+            capacity = concurrency + max_queue
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            tasks = [asyncio.create_task(hasher.hash(TEST_PASSWORD)) for _ in range(concurrency)]
+            try:
+                await wait_for_workers(backend)
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+                replacement = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+                tasks.append(replacement)
+                await asyncio.sleep(0)
+                with pytest.raises(AuthServiceBusy) as exc_info:
+                    await hasher.hash(TEST_PASSWORD)
+                assert exc_info.value.pending_count == capacity
+                assert len(backend.passwords) == concurrency
+            finally:
+                backend.release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            assert backend.max_active == concurrency
+            assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
+
+        async def test_run_cancelled_waiting_request_releases_hash_slot(self, hasher_factory):
+            concurrency = 1
+            max_queue = 1
+            cancelled_password = "cancelled-password"
+            replacement_password = "replacement-password"
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            running = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+            replacement = None
+            queued = hasher.hash(cancelled_password)
+            try:
+                await wait_for_workers(backend)
+                # Drive cancellation without yielding to wrap_future's scheduled callbacks.
+                queued.send(None)
+                with pytest.raises(asyncio.CancelledError):
+                    queued.throw(asyncio.CancelledError())
+
+                assert hasher._pending_count == concurrency
+                replacement = asyncio.create_task(hasher.hash(replacement_password))
+                await asyncio.sleep(0)
+                assert not replacement.done()
+            finally:
+                queued.close()
+                backend.release.set()
+                await running
+                if replacement is not None:
+                    assert await replacement == TEST_PASSWORD_HASH
+
+            assert backend.passwords == [TEST_PASSWORD, replacement_password]
+            assert backend.max_active == concurrency
+
+        async def test_run_completed_future_releases_hash_slot_without_deadlock(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            hasher = hasher_factory()
+
+            class CompletedFuture(Future):
+                def add_done_callback(self, callback):
+                    # Fail immediately instead of hanging the test if registration holds the lock.
+                    assert not hasher._lock.locked()
+                    super().add_done_callback(callback)
+
+            completed = CompletedFuture()
+            completed.set_result(TEST_PASSWORD_HASH)
+            mocker.patch.object(hasher._executor, "submit", return_value=completed)
+
+            assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
+            assert hasher._pending_count == 0
+            assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
+
+        async def test_run_pool_rejected_task_releases_hash_slot(self, hasher_factory, mocker):
+            hasher = hasher_factory()
+            submit_error = RuntimeError("Submission failed")
+            mocked_submit = mocker.patch.object(
+                hasher._executor, "submit", side_effect=submit_error
+            )
+
+            with pytest.raises(RuntimeError) as exc_info:
+                await hasher.hash(TEST_PASSWORD)
+
+            assert exc_info.value is submit_error
+            assert hasher._pending_count == 0
+            mocker.stop(mocked_submit)
+            assert await hasher.verify(TEST_PASSWORD, await hasher.hash(TEST_PASSWORD))
+
+        async def test_run_pool_shutdown_releases_hash_slot(self, hasher_factory):
+            hasher = hasher_factory()
+            hasher.shutdown()
+
+            for _ in range(2):
+                with pytest.raises(
+                    RuntimeError, match="cannot schedule new futures after shutdown"
+                ):
+                    await hasher.hash(TEST_PASSWORD)
+                assert hasher._pending_count == 0
