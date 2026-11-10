@@ -272,7 +272,9 @@ class TestTokenCodec:
                 signing_input, TEST_CONFIG.secret_key, algorithm=TEST_CONFIG.jwt_algorithm
             )
 
-        def test_create_access_token_configured_algorithm_signs_with_it(self, session_id: UUID):
+        def test_create_access_token_configured_algorithm_sets_algorithm_header(
+            self, session_id: UUID
+        ):
             config = dataclasses.replace(
                 TEST_CONFIG, jwt_algorithm=CONFIGURED_OTHER_ALGORITHM, secret_key=HS512_SECRET_KEY
             )

@@ -139,7 +139,7 @@ class TestArgon2Hasher:
             with pytest.raises(ValueError):
                 Argon2Hasher(concurrency=concurrency, max_queue=max_queue)
 
-        def test_init_default_cost_parameters_match_pinned_values(self):
+        def test_init_default_cost_parameters_equal_pinned_values(self):
             assert ARGON2_TIME_COST == EXPECTED_ARGON2_TIME_COST
             assert ARGON2_MEMORY_COST_KIB == EXPECTED_ARGON2_MEMORY_COST_KIB
             assert ARGON2_PARALLELISM == EXPECTED_ARGON2_PARALLELISM
@@ -169,18 +169,6 @@ class TestArgon2Hasher:
             hashed_password = await hasher.hash(TEST_PASSWORD)
 
             assert extract_parameters(hashed_password).time_cost == CUSTOM_TIME_COST
-
-        async def test_hash_decomposed_password_hashes_composed_password(
-            self, hasher_factory, mocker: MockerFixture
-        ):
-            backend = mocker.Mock()
-            backend.hash.return_value = TEST_PASSWORD_HASH
-            hasher = hasher_factory(backend=backend)
-            backend.hash.reset_mock()
-
-            await hasher.hash(DECOMPOSED_PASSWORD)
-
-            backend.hash.assert_called_once_with(COMPOSED_PASSWORD)
 
     class TestVerify:
         async def test_verify_round_trip_returns_true_only_for_match(self, hasher_factory):

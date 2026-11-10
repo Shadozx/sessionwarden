@@ -86,7 +86,7 @@ class TestAuthConfig:
         assert config.min_password_length == EXPECTED_DEFAULT_MIN_PASSWORD_LENGTH
         assert config.mfa_required is False
 
-    def test_auth_config_limits_match_documented_values(self):
+    def test_auth_config_limits_equal_documented_values(self):
         assert MIN_SECRET_LENGTH == EXPECTED_MIN_SECRET_LENGTH
         assert DEFAULT_MIN_PASSWORD_LENGTH == EXPECTED_DEFAULT_MIN_PASSWORD_LENGTH
         assert MIN_PASSWORD_LENGTH_FLOOR == EXPECTED_MIN_PASSWORD_LENGTH_FLOOR
