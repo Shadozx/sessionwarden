@@ -1,0 +1,104 @@
+"""Access and refresh token formats.
+
+The formats are fixed for good: changing a message string, the claims, their order or the
+type of a time claim changes every token and every derived secret already issued.
+"""
+
+import base64
+import hashlib
+import hmac
+from datetime import datetime
+from typing import Any, NamedTuple
+from uuid import UUID
+
+import jwt
+
+from sessionwarden.config import AuthConfig
+from sessionwarden.errors import InvalidToken
+
+REFRESH_TOKEN_PART_COUNT = 3
+
+
+class ParsedRefreshToken(NamedTuple):
+    session_id: UUID
+    secret: str
+    signature: str
+
+
+def hash_refresh_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def parse_refresh_token(token: str) -> ParsedRefreshToken | None:
+    parts = token.split(".")
+    if len(parts) != REFRESH_TOKEN_PART_COUNT or not all(parts):
+        return None
+
+    session_id, secret, signature = parts
+    try:
+        return ParsedRefreshToken(UUID(session_id), secret, signature)
+    except ValueError:
+        return None
+
+
+class TokenCodec:
+    """Token operations that need the keys from AuthConfig.
+
+    The issue time is passed in rather than read from a clock, so the caller owns time and
+    the same input always gives the same token.
+    """
+
+    def __init__(self, config: AuthConfig):
+        self._config = config
+
+    def create_access_token(self, *, user_id: str, session_id: UUID, now: datetime) -> str:
+        # Float timestamps from .timestamp() and this claim order are part of the format
+        claims = {
+            "sub": user_id,
+            "sid": str(session_id),
+            "exp": (now + self._config.access_token_ttl).timestamp(),
+            "iat": now.timestamp(),
+            "iss": self._config.issuer,
+            "aud": self._config.audience,
+        }
+
+        return jwt.encode(claims, self._config.secret_key, algorithm=self._config.jwt_algorithm)
+
+    def decode_access_token(self, token: str) -> dict[str, Any]:
+        try:
+            return jwt.decode(
+                token,
+                self._config.secret_key,
+                algorithms=[self._config.jwt_algorithm],
+                issuer=self._config.issuer,
+                audience=self._config.audience,
+                # issuer and audience already reject a missing claim, require makes it explicit.
+                # strict_aud stays off: only this library mints tokens, and it always writes a
+                # string.
+                options={"require": ["exp", "iss", "aud"]},
+            )
+        except jwt.PyJWTError as err:
+            raise InvalidToken from err
+
+    def derive_refresh_secret(self, session_id: UUID, generation: int) -> str:
+        message = f"refresh-secret:{session_id}:{generation}"
+        digest = hmac.new(
+            self._config.refresh_secret_key.encode(), message.encode(), hashlib.sha256
+        )
+
+        return base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode()
+
+    def create_refresh_token(self, session_id: UUID, secret: str) -> str:
+        return f"{session_id}.{secret}.{self._sign_refresh_token(session_id, secret)}"
+
+    def verify_refresh_token_signature(self, session_id: UUID, secret: str, signature: str) -> bool:
+        expected_signature = self._sign_refresh_token(session_id, secret)
+
+        return hmac.compare_digest(expected_signature.encode(), signature.encode())
+
+    def _sign_refresh_token(self, session_id: UUID, secret: str) -> str:
+        message = f"refresh-token:{session_id}.{secret}"
+
+        return hmac.new(
+            self._config.refresh_hmac_key.encode(), message.encode(), hashlib.sha256
+        ).hexdigest()

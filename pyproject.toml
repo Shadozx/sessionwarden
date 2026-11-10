@@ -42,9 +42,16 @@ ignore = [
 [tool.mypy]
 python_version = "3.11"
 files = ["src", "tests"]
+# Module names come from these roots, so tests/jwt_helpers.py is tests.jwt_helpers, as the
+# tests import it
+mypy_path = "src"
+explicit_package_bases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers --strict-config --import-mode=importlib"
+# Makes tests.jwt_helpers importable; the package itself still comes from the install, as it
+# lives in src/ rather than at the repository root
+pythonpath = ["."]
 asyncio_mode = "auto"
 filterwarnings = ["error"]

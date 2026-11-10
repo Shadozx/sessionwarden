@@ -5,7 +5,7 @@ sessionwarden.sqlalchemy, so importing sessionwarden never pulls in SQLAlchemy.
 """
 
 from sessionwarden.config import MAX_PASSWORD_LENGTH, AuthConfig
-from sessionwarden.emails import is_supported_email, normalize_email
+from sessionwarden.emails import fingerprint_email, is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthError,
@@ -17,6 +17,7 @@ from sessionwarden.errors import (
     SessionNotFound,
 )
 from sessionwarden.passwords import Argon2Hasher, normalize_password
+from sessionwarden.tokens import TokenCodec
 
 __all__ = [
     "MAX_PASSWORD_LENGTH",
@@ -30,6 +31,8 @@ __all__ = [
     "InvalidToken",
     "SessionNotFound",
     "SessionRevocationReason",
+    "TokenCodec",
+    "fingerprint_email",
     "is_supported_email",
     "normalize_email",
     "normalize_password",

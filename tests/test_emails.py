@@ -1,10 +1,27 @@
+import hashlib
+import hmac
+
 import pytest
 
-from sessionwarden.emails import is_supported_email, normalize_email
+from sessionwarden.emails import (
+    FINGERPRINT_HEX_LENGTH,
+    fingerprint_email,
+    is_supported_email,
+    normalize_email,
+)
 
 NORMALIZED_EMAIL = "user@example.com"
 PADDED_EMAIL = f" \t{NORMALIZED_EMAIL}\n "
 MIXED_CASE_EMAIL = "User@Example.COM"
+
+FINGERPRINT_KEY = "test-email-fingerprint-key-that-is-long-enough"
+EXPECTED_FINGERPRINT_HEX_LENGTH = 16
+
+# Made once by the code fingerprint_email was extracted from, so fingerprints in
+# logs written before the extraction still match
+ORIGINAL_FINGERPRINT_KEY = "vector-email-fingerprint-key-for-compatibility-tests"
+ORIGINAL_EMAIL = "User@Example.com"
+ORIGINAL_FINGERPRINT = "37024f0c784df1ea"
 
 
 class TestNormalizeEmail:
@@ -48,3 +65,41 @@ class TestIsSupportedEmail:
     )
     def test_is_supported_email_other_shape_returns_false(self, email: str):
         assert is_supported_email(email) is False
+
+
+class TestFingerprintEmail:
+    def test_fingerprint_email_returns_prefixed_hmac(self):
+        message = f"log-email:{NORMALIZED_EMAIL}"
+        expected_fingerprint = hmac.new(
+            FINGERPRINT_KEY.encode(), message.encode(), hashlib.sha256
+        ).hexdigest()[:EXPECTED_FINGERPRINT_HEX_LENGTH]
+
+        fingerprint = fingerprint_email(NORMALIZED_EMAIL, key=FINGERPRINT_KEY)
+
+        assert fingerprint == expected_fingerprint
+        assert len(fingerprint) == FINGERPRINT_HEX_LENGTH == EXPECTED_FINGERPRINT_HEX_LENGTH
+        assert NORMALIZED_EMAIL not in fingerprint
+
+    def test_fingerprint_email_mixed_case_returns_same_fingerprint(self):
+        assert fingerprint_email(MIXED_CASE_EMAIL, key=FINGERPRINT_KEY) == fingerprint_email(
+            NORMALIZED_EMAIL, key=FINGERPRINT_KEY
+        )
+
+    def test_fingerprint_email_other_address_returns_different_fingerprint(self):
+        other_email = f"other-{NORMALIZED_EMAIL}"
+
+        assert fingerprint_email(NORMALIZED_EMAIL, key=FINGERPRINT_KEY) != fingerprint_email(
+            other_email, key=FINGERPRINT_KEY
+        )
+
+    def test_fingerprint_email_other_key_returns_different_fingerprint(self):
+        rotated_key = f"{FINGERPRINT_KEY}-rotated"
+
+        assert fingerprint_email(NORMALIZED_EMAIL, key=FINGERPRINT_KEY) != fingerprint_email(
+            NORMALIZED_EMAIL, key=rotated_key
+        )
+
+    def test_fingerprint_email_original_address_returns_original_fingerprint(self):
+        fingerprint = fingerprint_email(ORIGINAL_EMAIL, key=ORIGINAL_FINGERPRINT_KEY)
+
+        assert fingerprint == ORIGINAL_FINGERPRINT

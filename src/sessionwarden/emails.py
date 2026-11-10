@@ -1,4 +1,8 @@
+import hashlib
+import hmac
 import re
+
+FINGERPRINT_HEX_LENGTH = 16
 
 # Shape of an address as stored in users.email: ASCII only, already lower-cased.
 # The local part allows the RFC 5322 atext set, so it never rejects an ASCII
@@ -21,3 +25,13 @@ def is_supported_email(email: str) -> bool:
     """
 
     return STORED_EMAIL_PATTERN.fullmatch(email) is not None
+
+
+# Keyed, because emails have little entropy: a plain hash is reversed with a list of known addresses.
+def fingerprint_email(email: str, *, key: str) -> str:
+    """Short stable identifier of an address for logs, which never contain the address itself."""
+
+    message = f"log-email:{normalize_email(email)}"
+    digest = hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+    return digest[:FINGERPRINT_HEX_LENGTH]
