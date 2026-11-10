@@ -13,6 +13,8 @@ KEY_FIELD_NAMES = ("secret_key", "refresh_hmac_key", "refresh_secret_key", "emai
 # HMAC only: asymmetric algorithms need a key pair and come with token checks shared
 # between services
 ALLOWED_JWT_ALGORITHMS = ("HS256", "HS384", "HS512")
+# An HMAC key shorter than the hash output weakens the signature (RFC 7518, section 3.2)
+MIN_SECRET_KEY_BYTES_BY_ALGORITHM = {"HS256": 32, "HS384": 48, "HS512": 64}
 
 DEFAULT_MIN_PASSWORD_LENGTH = 15
 MIN_PASSWORD_LENGTH_FLOOR = 8
@@ -74,6 +76,11 @@ class AuthConfig:
         if self.jwt_algorithm not in ALLOWED_JWT_ALGORITHMS:
             allowed = ", ".join(ALLOWED_JWT_ALGORITHMS)
             raise ValueError(f"jwt_algorithm must be one of {allowed}.")
+        min_key_bytes = MIN_SECRET_KEY_BYTES_BY_ALGORITHM[self.jwt_algorithm]
+        if len(self.secret_key.encode()) < min_key_bytes:
+            raise ValueError(
+                f"secret_key must be at least {min_key_bytes} bytes for {self.jwt_algorithm}."
+            )
 
     def _check_lifetimes(self) -> None:
         for name in LIFETIME_FIELD_NAMES:

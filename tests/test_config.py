@@ -53,6 +53,8 @@ PLACEHOLDER_KEYS = sorted(
 )
 
 EXPECTED_JWT_ALGORITHMS = ("HS256", "HS384", "HS512")
+# The hash output size of each algorithm, the shortest HMAC key RFC 7518 allows for it
+EXPECTED_MIN_SECRET_KEY_BYTES = {"HS256": 32, "HS384": 48, "HS512": 64}
 
 DEFAULT_ACCESS_TOKEN_TTL = timedelta(minutes=15)
 DEFAULT_SESSION_IDLE_TTL = timedelta(days=30)
@@ -200,8 +202,21 @@ class TestJwtClaimFields:
 
 class TestJwtAlgorithmField:
     @pytest.mark.parametrize("algorithm", EXPECTED_JWT_ALGORITHMS)
-    def test_jwt_algorithm_hmac_algorithm_accepted(self, algorithm: str):
-        assert make_config(jwt_algorithm=algorithm).jwt_algorithm == algorithm
+    def test_jwt_algorithm_hmac_algorithm_with_shortest_key_accepted(self, algorithm: str):
+        shortest_key = "x" * EXPECTED_MIN_SECRET_KEY_BYTES[algorithm]
+
+        config = make_config(jwt_algorithm=algorithm, secret_key=shortest_key)
+
+        assert config.jwt_algorithm == algorithm
+
+    # HS256 needs 32 bytes, which the general minimum key length already enforces
+    @pytest.mark.parametrize("algorithm", ["HS384", "HS512"])
+    def test_jwt_algorithm_secret_key_shorter_than_hash_raises_value_error(self, algorithm: str):
+        min_key_bytes = EXPECTED_MIN_SECRET_KEY_BYTES[algorithm]
+        message = f"secret_key must be at least {min_key_bytes} bytes for {algorithm}."
+
+        with pytest.raises(ValueError, match=exact_message(message)):
+            make_config(jwt_algorithm=algorithm, secret_key="x" * (min_key_bytes - 1))
 
     @pytest.mark.parametrize(
         "algorithm",
