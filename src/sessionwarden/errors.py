@@ -31,3 +31,7 @@ class EmailAlreadyRegistered(AuthError):
 
 class SessionNotFound(AuthError):
     """The session does not exist or belongs to another user."""
+
+
+class UserNotFound(AuthError):
+    """The user a valid session or request points to no longer exists."""

@@ -8,6 +8,7 @@ from sessionwarden.errors import (
     InvalidCredentials,
     InvalidToken,
     SessionNotFound,
+    UserNotFound,
 )
 
 PENDING_COUNT = 20
@@ -23,6 +24,7 @@ class TestAuthError:
             pytest.param(AuthServiceBusy, id="auth_service_busy"),
             pytest.param(EmailAlreadyRegistered, id="email_already_registered"),
             pytest.param(SessionNotFound, id="session_not_found"),
+            pytest.param(UserNotFound, id="user_not_found"),
         ],
     )
     def test_issubclass_library_error_returns_true(self, error_class: type[Exception]):

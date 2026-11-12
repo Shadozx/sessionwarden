@@ -7,6 +7,7 @@ type of a time claim changes every token and every derived secret already issued
 import base64
 import hashlib
 import hmac
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID
@@ -17,6 +18,14 @@ from sessionwarden.config import AuthConfig
 from sessionwarden.errors import InvalidToken
 
 REFRESH_TOKEN_PART_COUNT = 3
+
+
+@dataclass(frozen=True)
+class TokenPair:
+    access_token: str
+    refresh_token: str
+    # Lifetime of the access token in seconds, so a client knows when to refresh
+    expires_in: int
 
 
 class ParsedRefreshToken(NamedTuple):
