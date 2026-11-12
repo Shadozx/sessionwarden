@@ -8,13 +8,14 @@ the stored object itself, as populate_existing does. Locks and real transactions
 Postgres, not here.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sessionwarden.enums import SessionRevocationReason
+from sessionwarden.errors import AuthServiceBusy
 
 INITIAL_PASSWORD_VERSION = 0
 
@@ -53,6 +54,9 @@ class FakeUserStore:
         self.users = {user.pk: user for user in users}
         self.locked_keys: list[int] = []
         self.updated: list[FakeUser] = []
+        # Runs just before a locked read returns, as another request that changed or deleted
+        # the user while this one waited for the lock
+        self.on_lock: Callable[[int], None] | None = None
 
     def key_of(self, user: FakeUser) -> int:
         return user.pk
@@ -65,6 +69,8 @@ class FakeUserStore:
 
     async def get_by_key_for_update(self, key: int) -> FakeUser | None:
         self.locked_keys.append(key)
+        if self.on_lock is not None:
+            self.on_lock(key)
 
         return self.users.get(key)
 
@@ -73,11 +79,11 @@ class FakeUserStore:
 
 
 class FakeSessionStore:
-    def __init__(self, users: FakeUserStore):
+    def __init__(self, user_store: FakeUserStore):
         self.sessions: dict[UUID, FakeSession] = {}
         self.locked_ids: list[UUID] = []
         self.updated: list[FakeSession] = []
-        self._users = users
+        self._user_store = user_store
 
     def user_key_of(self, user_session: FakeSession) -> int:
         return user_session.owner_key
@@ -123,7 +129,7 @@ class FakeSessionStore:
         if user_session is None or not is_active(user_session, now):
             return None
 
-        user = await self._users.get_by_key(user_session.owner_key)
+        user = await self._user_store.get_by_key(user_session.owner_key)
         if user is None:
             return None
 
@@ -200,9 +206,72 @@ class FakeUnitOfWork:
         self.rollbacks += 1
 
 
+class FakePasswordHasher:
+    """A hasher without Argon2: it returns what a test sets and records how it was called.
+
+    on_verify and on_hash run when the service reaches the hasher, so a test can check what had
+    already happened by then, such as a commit or a lock.
+    """
+
+    def __init__(self) -> None:
+        self.verify_result = True
+        self.needs_rehash_result = False
+        self.hash_result = "fake-rehashed-password"
+        self.verify_error: AuthServiceBusy | None = None
+        self.hash_error: AuthServiceBusy | None = None
+        self.verify_calls: list[tuple[str, str]] = []
+        self.verify_dummy_calls: list[str] = []
+        self.hash_calls: list[str] = []
+        self.needs_rehash_calls: list[str] = []
+        self.on_verify: Callable[[], None] | None = None
+        self.on_hash: Callable[[], None] | None = None
+
+    async def hash(self, password: str) -> str:
+        self.hash_calls.append(password)
+        if self.on_hash is not None:
+            self.on_hash()
+        if self.hash_error is not None:
+            raise self.hash_error
+
+        return self.hash_result
+
+    async def verify(self, plain_password: str, hashed_password: str) -> bool:
+        self.verify_calls.append((plain_password, hashed_password))
+
+        return self._verify_outcome(self.verify_result)
+
+    async def verify_dummy(self, plain_password: str) -> bool:
+        self.verify_dummy_calls.append(plain_password)
+
+        return self._verify_outcome(False)
+
+    def needs_rehash(self, hashed_password: str) -> bool:
+        self.needs_rehash_calls.append(hashed_password)
+
+        return self.needs_rehash_result
+
+    def _verify_outcome(self, result: bool) -> bool:
+        if self.on_verify is not None:
+            self.on_verify()
+        if self.verify_error is not None:
+            raise self.verify_error
+
+        return result
+
+
+class FakeClock:
+    def __init__(self, now: datetime):
+        self.now = now
+
+    def utc_now(self) -> datetime:
+        return self.now
+
+
 if TYPE_CHECKING:
+    from sessionwarden.passwords import Argon2Hasher
     from sessionwarden.protocols import (
         PasswordFields,
+        PasswordHasher,
         SessionFields,
         SessionStore,
         UnitOfWork,
@@ -211,9 +280,13 @@ if TYPE_CHECKING:
 
     # Checked by mypy only: the fakes must satisfy the store protocols, and the fake models must
     # carry the fields the service reaches through password_fields and session_fields
-    _users: UserStore[FakeUser, int] = FakeUserStore()
-    _sessions: SessionStore[FakeSession, FakeUser, int] = FakeSessionStore(FakeUserStore())
+    _user_store: UserStore[FakeUser, int] = FakeUserStore()
+    _session_store: SessionStore[FakeSession, FakeUser, int] = FakeSessionStore(FakeUserStore())
     _unit_of_work: UnitOfWork = FakeUnitOfWork()
+    _password_hasher: PasswordHasher = FakePasswordHasher()
+
+    def _check_argon2_hasher(hasher: Argon2Hasher) -> PasswordHasher:
+        return hasher
 
     def _check_fields(user: FakeUser, user_session: FakeSession) -> None:
         _password_fields: PasswordFields = user

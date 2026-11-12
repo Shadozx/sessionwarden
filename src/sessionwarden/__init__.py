@@ -18,6 +18,7 @@ from sessionwarden.errors import (
     UserNotFound,
 )
 from sessionwarden.passwords import Argon2Hasher, normalize_password
+from sessionwarden.service import AuthService
 from sessionwarden.tokens import TokenCodec, TokenPair
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "Argon2Hasher",
     "AuthConfig",
     "AuthError",
+    "AuthService",
     "AuthServiceBusy",
     "CurrentPasswordIncorrect",
     "EmailAlreadyRegistered",

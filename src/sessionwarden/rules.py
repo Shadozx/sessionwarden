@@ -6,6 +6,9 @@ from datetime import datetime
 
 from sessionwarden.config import AuthConfig
 
+# The generation of a new session's refresh secret; every rotation adds one
+INITIAL_REFRESH_GENERATION = 0
+
 
 # A str mixin rather than StrEnum, the same as every enum of the library
 class RefreshTokenMatch(str, enum.Enum):
