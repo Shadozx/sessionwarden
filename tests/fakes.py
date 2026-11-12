@@ -83,6 +83,8 @@ class FakeSessionStore:
         self.sessions: dict[UUID, FakeSession] = {}
         self.locked_ids: list[UUID] = []
         self.updated: list[FakeSession] = []
+        # Runs just before a locked read returns, so a test can tell what happened before the lock
+        self.on_lock: Callable[[UUID], None] | None = None
         self._user_store = user_store
 
     def user_key_of(self, user_session: FakeSession) -> int:
@@ -119,6 +121,8 @@ class FakeSessionStore:
 
     async def get_by_id_for_update(self, session_id: UUID) -> FakeSession | None:
         self.locked_ids.append(session_id)
+        if self.on_lock is not None:
+            self.on_lock(session_id)
 
         return self.sessions.get(session_id)
 
@@ -198,9 +202,13 @@ class FakeUnitOfWork:
     def __init__(self) -> None:
         self.commits = 0
         self.rollbacks = 0
+        # Runs at every commit, so a test can check what had been changed by then
+        self.on_commit: Callable[[], None] | None = None
 
     async def commit(self) -> None:
         self.commits += 1
+        if self.on_commit is not None:
+            self.on_commit()
 
     async def rollback(self) -> None:
         self.rollbacks += 1
@@ -262,8 +270,11 @@ class FakePasswordHasher:
 class FakeClock:
     def __init__(self, now: datetime):
         self.now = now
+        self.reads = 0
 
     def utc_now(self) -> datetime:
+        self.reads += 1
+
         return self.now
 
 

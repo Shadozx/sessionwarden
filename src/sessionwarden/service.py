@@ -1,19 +1,28 @@
 """The authentication service: sessions, and password login on top of them."""
 
+import hmac
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Generic
+from typing import Generic, assert_never
 from uuid import UUID, uuid4
 
 import structlog
 
 from sessionwarden.config import AuthConfig
 from sessionwarden.emails import fingerprint_email, normalize_email
-from sessionwarden.errors import AuthServiceBusy, EmailAlreadyRegistered, InvalidCredentials
+from sessionwarden.enums import SessionRevocationReason
+from sessionwarden.errors import (
+    AuthServiceBusy,
+    EmailAlreadyRegistered,
+    InvalidCredentials,
+    InvalidToken,
+)
 from sessionwarden.protocols import (
     USER_AGENT_MAX_LENGTH,
     KeyT,
     PasswordHasher,
+    SessionFields,
     SessionStore,
     SessionT,
     UnitOfWork,
@@ -22,10 +31,23 @@ from sessionwarden.protocols import (
     password_fields,
     session_fields,
 )
-from sessionwarden.rules import INITIAL_REFRESH_GENERATION, calculate_new_session_expiry
-from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret
+from sessionwarden.rules import (
+    INITIAL_REFRESH_GENERATION,
+    RefreshTokenMatch,
+    calculate_new_session_expiry,
+    calculate_refreshed_session_expiry,
+    classify_refresh_secret,
+)
+from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 
 logger = structlog.get_logger()
+
+
+@dataclass(frozen=True)
+class ResolvedRefreshToken(Generic[SessionT]):
+    user_session: SessionT
+    match: RefreshTokenMatch
+    now: datetime
 
 
 class AuthService(Generic[UserT, SessionT, KeyT]):
@@ -143,6 +165,86 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
+    async def refresh(self, refresh_token: str) -> TokenPair:
+        resolved = await self._resolve_refresh_token(refresh_token)
+        if resolved is None:
+            raise InvalidToken
+
+        user_session = resolved.user_session
+        fields = session_fields(user_session)
+        match = resolved.match
+        now = resolved.now
+        if match is RefreshTokenMatch.MISMATCH:
+            await self._revoke_for_reuse(user_session, now)
+
+            logger.warning(
+                "refresh_token_reuse_detected",
+                session_id=str(fields.id),
+                user_id=self._session_store.user_key_of(user_session),
+            )
+            raise InvalidToken
+
+        if match is RefreshTokenMatch.CURRENT:
+            fields.previous_refresh_token_hash = fields.refresh_token_hash
+            fields.rotated_at = now
+            fields.refresh_generation += 1
+            secret = self._set_refresh_secret(fields)
+        elif match is RefreshTokenMatch.PREVIOUS_IN_GRACE:
+            # A replay inside the grace window gets the successor the first refresh issued, so
+            # nothing is rotated. It is checked before the session is touched, because a
+            # replay that cannot be served must leave the session as it was.
+            replayed_secret = self._replayable_secret(fields)
+            if replayed_secret is None:
+                logger.warning("refresh_replay_unavailable", session_id=str(fields.id))
+                raise InvalidToken
+            secret = replayed_secret
+        else:
+            assert_never(match)
+
+        fields.last_used_at = now
+        fields.expires_at = calculate_refreshed_session_expiry(
+            created_at=fields.created_at, now=now, config=self._config
+        )
+        tokens = self._issue_tokens(
+            self._session_store.user_key_of(user_session), fields.id, secret, now
+        )
+
+        await self._session_store.update(user_session)
+        await self._unit_of_work.commit()
+
+        logger.info("user_session_refresh_success", session_id=str(fields.id), match=match.value)
+
+        return tokens
+
+    async def logout(self, refresh_token: str) -> None:
+        """End the session of a refresh token; a token that names no usable session is ignored."""
+
+        resolved = await self._resolve_refresh_token(refresh_token)
+        if resolved is None:
+            return
+
+        user_session = resolved.user_session
+        fields = session_fields(user_session)
+        match = resolved.match
+        now = resolved.now
+        if match is RefreshTokenMatch.MISMATCH:
+            await self._revoke_for_reuse(user_session, now)
+
+            logger.warning(
+                "logout_token_reuse_detected",
+                session_id=str(fields.id),
+                user_id=self._session_store.user_key_of(user_session),
+            )
+            return
+
+        fields.revoked_at = now
+        fields.revoked_reason = SessionRevocationReason.LOGOUT
+
+        await self._session_store.update(user_session)
+        await self._unit_of_work.commit()
+
+        logger.info("user_logout_success", session_id=str(fields.id), match=match.value)
+
     async def ensure_email_available(self, email: str) -> None:
         """Raise EmailAlreadyRegistered if the email belongs to a user; for registration."""
 
@@ -174,6 +276,80 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         await self._unit_of_work.commit()
 
         return tokens, user_session
+
+    async def _resolve_refresh_token(self, token: str) -> ResolvedRefreshToken[SessionT] | None:
+        parsed_token = parse_refresh_token(token)
+        if parsed_token is None:
+            logger.warning("refresh_token_rejected_malformed")
+            return None
+
+        session_id, secret, signature = parsed_token
+        if not self._codec.verify_refresh_token_signature(session_id, secret, signature):
+            logger.warning("refresh_token_rejected_invalid_signature", session_id=str(session_id))
+            return None
+
+        user_session = await self._session_store.get_by_id_for_update(session_id)
+        if user_session is None:
+            logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
+            return None
+
+        # Read after the lock, so a request that waited for it sees the time it actually acts at
+        now = self._clock()
+        fields = session_fields(user_session)
+
+        if fields.revoked_at is not None:
+            logger.warning(
+                "refresh_token_used_on_revoked_session",
+                session_id=str(session_id),
+                revoked_reason=fields.revoked_reason,
+            )
+            return None
+
+        # The same boundary as rules.is_session_active, checked apart for its own log event
+        if fields.expires_at <= now:
+            logger.info("refresh_token_rejected_session_expired", session_id=str(session_id))
+            return None
+
+        match = classify_refresh_secret(
+            hash_refresh_secret(secret),
+            current_hash=fields.refresh_token_hash,
+            previous_hash=fields.previous_refresh_token_hash,
+            rotated_at=fields.rotated_at,
+            now=now,
+            config=self._config,
+        )
+
+        return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
+
+    async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
+        # Commits here: the caller raises or returns right after, and the rollback at the end of
+        # the request would undo a revocation that is not committed yet
+        fields = session_fields(user_session)
+        fields.revoked_at = now
+        fields.revoked_reason = SessionRevocationReason.REUSE_DETECTED
+        await self._session_store.update(user_session)
+        await self._unit_of_work.commit()
+
+    def _set_refresh_secret(self, fields: SessionFields) -> str:
+        """Derive the secret of the session's current generation and store its hash."""
+
+        secret = self._codec.derive_refresh_secret(fields.id, fields.refresh_generation)
+        fields.refresh_token_hash = hash_refresh_secret(secret)
+
+        return secret
+
+    def _replayable_secret(self, fields: SessionFields) -> str | None:
+        """Secret of the current generation, if that is the one the stored hash belongs to.
+
+        A session whose current secret was issued at random, before secrets were derived,
+        cannot hand it out again: only its hash is known.
+        """
+
+        secret = self._codec.derive_refresh_secret(fields.id, fields.refresh_generation)
+        if not hmac.compare_digest(hash_refresh_secret(secret), fields.refresh_token_hash):
+            return None
+
+        return secret
 
     def _issue_tokens(
         self, user_key: KeyT, session_id: UUID, secret: str, now: datetime

@@ -1,3 +1,5 @@
+import dataclasses
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -6,7 +8,13 @@ from structlog.testing import capture_logs
 
 from sessionwarden.config import AuthConfig
 from sessionwarden.emails import fingerprint_email
-from sessionwarden.errors import AuthServiceBusy, EmailAlreadyRegistered, InvalidCredentials
+from sessionwarden.enums import SessionRevocationReason
+from sessionwarden.errors import (
+    AuthServiceBusy,
+    EmailAlreadyRegistered,
+    InvalidCredentials,
+    InvalidToken,
+)
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION
 from sessionwarden.service import AuthService
@@ -54,6 +62,26 @@ PENDING_COUNT = 22
 LOGIN_COMMIT_COUNT = 2
 # Commits of a rejected login: only the read transaction before Argon2
 REJECTED_LOGIN_COMMIT_COUNT = 1
+
+# A current secret of the kind issued before secrets were derived from the generation
+REFRESH_SECRET = "random-refresh-secret"
+OTHER_RANDOM_SECRET = "other-random-refresh-secret"
+WRONG_SECRET = "wrong-refresh-secret"
+ONE_MICROSECOND = timedelta(microseconds=1)
+
+MALFORMED_REFRESH_TOKENS = [
+    pytest.param("", id="empty"),
+    pytest.param("malformed-token", id="malformed"),
+    pytest.param("invalid-uuid.secret.signature", id="invalid_uuid"),
+]
+FORGED_SIGNATURES = [
+    pytest.param("forged-signature", id="ascii"),
+    pytest.param("підроблений-підпис", id="non_ascii"),
+]
+WITHIN_GRACE_AGES = [
+    pytest.param(ONE_SECOND, id="within_grace"),
+    pytest.param(CONFIG.refresh_reuse_grace, id="at_grace_boundary"),
+]
 
 
 @pytest.fixture
@@ -546,3 +574,530 @@ class TestEnsureEmailAvailable:
     ):
         with pytest.raises(EmailAlreadyRegistered):
             await service.ensure_email_available(email)
+
+
+@pytest.fixture
+async def active_session(session_store: FakeSessionStore) -> FakeSession:
+    return await session_store.create(
+        session_id=uuid4(),
+        user_key=USER_KEY,
+        user_agent=USER_AGENT,
+        refresh_generation=INITIAL_REFRESH_GENERATION,
+        refresh_token_hash=hash_refresh_secret(REFRESH_SECRET),
+        created_at=NOW - ONE_DAY,
+        last_used_at=NOW - ONE_DAY,
+        expires_at=NOW + ONE_DAY,
+    )
+
+
+def refresh_token_for(user_session: FakeSession, secret: str = REFRESH_SECRET) -> str:
+    return CODEC.create_refresh_token(user_session.id, secret)
+
+
+def forged_token_for(user_session: FakeSession, signature: str) -> str:
+    return f"{user_session.id}.{REFRESH_SECRET}.{signature}"
+
+
+def without_revocation(user_session: FakeSession) -> FakeSession:
+    return dataclasses.replace(user_session, revoked_at=None, revoked_reason=None)
+
+
+def keep_unrotated(user_session: FakeSession) -> None:
+    pass
+
+
+def set_unrelated_previous(user_session: FakeSession) -> None:
+    user_session.previous_refresh_token_hash = hash_refresh_secret(OTHER_RANDOM_SECRET)
+    user_session.rotated_at = NOW
+
+
+def expire_rotation_grace(user_session: FakeSession) -> None:
+    user_session.previous_refresh_token_hash = hash_refresh_secret(WRONG_SECRET)
+    user_session.rotated_at = NOW - CONFIG.refresh_reuse_grace - ONE_MICROSECOND
+
+
+def set_previous_without_rotated_at(user_session: FakeSession) -> None:
+    user_session.previous_refresh_token_hash = hash_refresh_secret(WRONG_SECRET)
+
+
+# Rotation states in which the wrong secret matches neither the current nor a usable previous one
+REUSE_STATES = [
+    pytest.param(keep_unrotated, id="never_rotated"),
+    pytest.param(set_unrelated_previous, id="unrelated_previous"),
+    pytest.param(expire_rotation_grace, id="grace_expired"),
+    pytest.param(set_previous_without_rotated_at, id="missing_rotated_at"),
+]
+
+
+def rotate_away_from_presented(
+    user_session: FakeSession, *, rotation_age: timedelta, current_secret: str
+) -> None:
+    """Make REFRESH_SECRET the previous secret and current_secret the current one."""
+
+    user_session.refresh_token_hash = hash_refresh_secret(current_secret)
+    user_session.previous_refresh_token_hash = hash_refresh_secret(REFRESH_SECRET)
+    user_session.rotated_at = NOW - rotation_age
+
+
+class TestRefresh:
+    async def test_refresh_reads_clock_after_acquiring_session_lock(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        clock: FakeClock,
+        active_session: FakeSession,
+    ):
+        clock_reads_at_lock: list[int] = []
+        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+
+        await service.refresh(refresh_token_for(active_session))
+
+        assert clock_reads_at_lock == [0]
+        assert active_session.rotated_at == active_session.last_used_at == NOW
+        assert session_store.locked_ids == [active_session.id]
+
+    @pytest.mark.parametrize(
+        ("session_age", "expected_remaining_lifetime"),
+        [
+            pytest.param(ONE_DAY, SESSION_IDLE_TTL, id="idle_window"),
+            pytest.param(CONFIG.session_max_ttl - ONE_DAY, ONE_DAY, id="absolute_limit"),
+        ],
+    )
+    async def test_refresh_current_secret_rotates_secret_and_sets_expiration(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        session_age: timedelta,
+        expected_remaining_lifetime: timedelta,
+    ):
+        active_session.created_at = NOW - session_age
+        original_created_at = active_session.created_at
+        original_hash = active_session.refresh_token_hash
+        original_generation = active_session.refresh_generation
+
+        tokens = await service.refresh(refresh_token_for(active_session))
+
+        parsed_token = parse_refresh_token(tokens.refresh_token)
+        assert parsed_token is not None
+        assert parsed_token.session_id == active_session.id
+        assert CODEC.verify_refresh_token_signature(*parsed_token)
+        new_secret = CODEC.derive_refresh_secret(active_session.id, original_generation + 1)
+        assert parsed_token.secret == new_secret
+        assert active_session.refresh_token_hash == hash_refresh_secret(new_secret)
+        assert active_session.previous_refresh_token_hash == original_hash
+        assert active_session.refresh_generation == original_generation + 1
+        assert active_session.rotated_at == active_session.last_used_at == NOW
+        assert active_session.created_at == original_created_at
+        assert active_session.expires_at == NOW + expected_remaining_lifetime
+        claims = read_jwt_claims(tokens.access_token)
+        assert claims["sub"] == str(USER_KEY)
+        assert claims["sid"] == str(active_session.id)
+        assert tokens.expires_in == int(ACCESS_TOKEN_TTL.total_seconds())
+        assert session_store.updated == [active_session]
+        assert unit_of_work.commits == 1
+
+    # Sessions issued before secrets were derived hold a random one, and it must keep working
+    async def test_refresh_random_current_secret_updates_to_derived_secret(
+        self, service: AuthService[FakeUser, FakeSession, int], active_session: FakeSession
+    ):
+        original_generation = active_session.refresh_generation
+        assert REFRESH_SECRET != CODEC.derive_refresh_secret(active_session.id, original_generation)
+
+        tokens = await service.refresh(refresh_token_for(active_session))
+
+        expected_secret = CODEC.derive_refresh_secret(active_session.id, original_generation + 1)
+        parsed_token = parse_refresh_token(tokens.refresh_token)
+        assert parsed_token is not None
+        assert parsed_token.secret == expected_secret
+        assert active_session.refresh_token_hash == hash_refresh_secret(expected_secret)
+
+    @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
+    async def test_refresh_malformed_token_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        token: str,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(token)
+
+        assert logs == [{"event": "refresh_token_rejected_malformed", "log_level": "warning"}]
+        assert session_store.locked_ids == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("signature", FORGED_SIGNATURES)
+    async def test_refresh_invalid_signature_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        signature: str,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(forged_token_for(active_session, signature))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_invalid_signature",
+                "session_id": str(active_session.id),
+                "log_level": "warning",
+            }
+        ]
+        assert active_session.revoked_at is None
+        assert session_store.locked_ids == []
+        assert unit_of_work.commits == 0
+
+    async def test_refresh_unknown_session_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        unknown_session_id = uuid4()
+        token = CODEC.create_refresh_token(unknown_session_id, REFRESH_SECRET)
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(token)
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_not_found",
+                "session_id": str(unknown_session_id),
+                "log_level": "warning",
+            }
+        ]
+        assert session_store.locked_ids == [unknown_session_id]
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        "revoked_reason",
+        [pytest.param(reason, id=reason.value.lower()) for reason in SessionRevocationReason],
+    )
+    async def test_refresh_revoked_session_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        revoked_reason: SessionRevocationReason,
+    ):
+        revoked_at = NOW - ONE_SECOND
+        active_session.revoked_at = revoked_at
+        active_session.revoked_reason = revoked_reason
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session))
+
+        assert logs == [
+            {
+                "event": "refresh_token_used_on_revoked_session",
+                "session_id": str(active_session.id),
+                "revoked_reason": revoked_reason,
+                "log_level": "warning",
+            }
+        ]
+        assert active_session.revoked_at == revoked_at
+        assert active_session.revoked_reason == revoked_reason
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        "elapsed_since_expiration",
+        [pytest.param(ONE_DAY, id="expired"), pytest.param(timedelta(0), id="expiring_now")],
+    )
+    async def test_refresh_expired_session_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        elapsed_since_expiration: timedelta,
+    ):
+        active_session.expires_at = NOW - elapsed_since_expiration
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_expired",
+                "session_id": str(active_session.id),
+                "log_level": "info",
+            }
+        ]
+        assert active_session.revoked_at is None
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("rotation_age", WITHIN_GRACE_AGES)
+    async def test_refresh_previous_secret_in_grace_returns_current_successor(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        rotation_age: timedelta,
+    ):
+        current_secret = CODEC.derive_refresh_secret(
+            active_session.id, active_session.refresh_generation
+        )
+        rotate_away_from_presented(
+            active_session, rotation_age=rotation_age, current_secret=current_secret
+        )
+        unrotated = dataclasses.replace(active_session)
+
+        with capture_logs() as logs:
+            tokens = await service.refresh(refresh_token_for(active_session))
+
+        parsed_token = parse_refresh_token(tokens.refresh_token)
+        assert parsed_token is not None
+        assert parsed_token.secret == current_secret
+        assert CODEC.verify_refresh_token_signature(*parsed_token)
+        assert active_session.refresh_token_hash == unrotated.refresh_token_hash
+        assert active_session.previous_refresh_token_hash == unrotated.previous_refresh_token_hash
+        assert active_session.refresh_generation == unrotated.refresh_generation
+        assert active_session.rotated_at == unrotated.rotated_at
+        assert active_session.revoked_at is None
+        assert active_session.last_used_at == NOW
+        assert active_session.expires_at == NOW + SESSION_IDLE_TTL
+        assert read_jwt_claims(tokens.access_token)["sid"] == str(active_session.id)
+        assert logs == [
+            {
+                "event": "user_session_refresh_success",
+                "session_id": str(active_session.id),
+                "match": "PREVIOUS_IN_GRACE",
+                "log_level": "info",
+            }
+        ]
+        assert session_store.updated == [active_session]
+        assert unit_of_work.commits == 1
+
+    async def test_refresh_previous_secret_with_random_current_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+    ):
+        rotate_away_from_presented(
+            active_session, rotation_age=timedelta(0), current_secret=OTHER_RANDOM_SECRET
+        )
+        untouched = dataclasses.replace(active_session)
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session))
+
+        assert active_session == untouched
+        assert logs == [
+            {
+                "event": "refresh_replay_unavailable",
+                "session_id": str(active_session.id),
+                "log_level": "warning",
+            }
+        ]
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("make_rotation_state", REUSE_STATES)
+    async def test_refresh_reused_secret_commits_revocation_before_raising(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        make_rotation_state: Callable[[FakeSession], None],
+    ):
+        make_rotation_state(active_session)
+        unrevoked = dataclasses.replace(active_session)
+        states_at_commit: list[tuple[list[FakeSession], object, object]] = []
+
+        def record_state() -> None:
+            states_at_commit.append(
+                (
+                    list(session_store.updated),
+                    active_session.revoked_at,
+                    active_session.revoked_reason,
+                )
+            )
+
+        unit_of_work.on_commit = record_state
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session, WRONG_SECRET))
+
+        assert states_at_commit == [([active_session], NOW, SessionRevocationReason.REUSE_DETECTED)]
+        assert logs == [
+            {
+                "event": "refresh_token_reuse_detected",
+                "session_id": str(active_session.id),
+                "user_id": USER_KEY,
+                "log_level": "warning",
+            }
+        ]
+        assert without_revocation(active_session) == unrevoked
+
+
+class TestLogout:
+    async def test_logout_current_secret_revokes_session(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        clock: FakeClock,
+        active_session: FakeSession,
+    ):
+        clock_reads_at_lock: list[int] = []
+        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+
+        with capture_logs() as logs:
+            await service.logout(refresh_token_for(active_session))
+
+        assert clock_reads_at_lock == [0]
+        assert active_session.revoked_at == NOW
+        assert active_session.revoked_reason == SessionRevocationReason.LOGOUT
+        assert logs == [
+            {
+                "event": "user_logout_success",
+                "session_id": str(active_session.id),
+                "match": "CURRENT",
+                "log_level": "info",
+            }
+        ]
+        assert session_store.updated == [active_session]
+        assert unit_of_work.commits == 1
+
+    @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
+    async def test_logout_malformed_token_skips_revocation(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        token: str,
+    ):
+        with capture_logs() as logs:
+            await service.logout(token)
+
+        assert logs == [{"event": "refresh_token_rejected_malformed", "log_level": "warning"}]
+        assert session_store.locked_ids == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("signature", FORGED_SIGNATURES)
+    async def test_logout_invalid_signature_skips_revocation(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        signature: str,
+    ):
+        with capture_logs() as logs:
+            await service.logout(forged_token_for(active_session, signature))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_invalid_signature",
+                "session_id": str(active_session.id),
+                "log_level": "warning",
+            }
+        ]
+        assert active_session.revoked_at is None
+        assert session_store.locked_ids == []
+        assert unit_of_work.commits == 0
+
+    async def test_logout_unknown_session_skips_revocation(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        unknown_session_id = uuid4()
+
+        with capture_logs() as logs:
+            await service.logout(CODEC.create_refresh_token(unknown_session_id, WRONG_SECRET))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_not_found",
+                "session_id": str(unknown_session_id),
+                "log_level": "warning",
+            }
+        ]
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        "make_rotation_state",
+        [
+            pytest.param(keep_unrotated, id="wrong_secret"),
+            pytest.param(expire_rotation_grace, id="previous_secret_after_grace"),
+        ],
+    )
+    async def test_logout_reused_secret_revokes_session_as_reuse(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        make_rotation_state: Callable[[FakeSession], None],
+    ):
+        make_rotation_state(active_session)
+        unrevoked = dataclasses.replace(active_session)
+        states_at_commit: list[tuple[object, object]] = []
+        unit_of_work.on_commit = lambda: states_at_commit.append(
+            (active_session.revoked_at, active_session.revoked_reason)
+        )
+
+        with capture_logs() as logs:
+            await service.logout(refresh_token_for(active_session, WRONG_SECRET))
+
+        assert states_at_commit == [(NOW, SessionRevocationReason.REUSE_DETECTED)]
+        assert logs == [
+            {
+                "event": "logout_token_reuse_detected",
+                "session_id": str(active_session.id),
+                "user_id": USER_KEY,
+                "log_level": "warning",
+            }
+        ]
+        assert without_revocation(active_session) == unrevoked
+        assert session_store.updated == [active_session]
+
+    @pytest.mark.parametrize("rotation_age", WITHIN_GRACE_AGES)
+    async def test_logout_previous_secret_in_grace_revokes_session(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeSession,
+        rotation_age: timedelta,
+    ):
+        rotate_away_from_presented(
+            active_session, rotation_age=rotation_age, current_secret=OTHER_RANDOM_SECRET
+        )
+        unrevoked = dataclasses.replace(active_session)
+
+        with capture_logs() as logs:
+            await service.logout(refresh_token_for(active_session))
+
+        assert without_revocation(active_session) == unrevoked
+        assert active_session.revoked_at == NOW
+        assert active_session.revoked_reason == SessionRevocationReason.LOGOUT
+        assert logs == [
+            {
+                "event": "user_logout_success",
+                "session_id": str(active_session.id),
+                "match": "PREVIOUS_IN_GRACE",
+                "log_level": "info",
+            }
+        ]
+        assert unit_of_work.commits == 1
