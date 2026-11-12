@@ -34,6 +34,176 @@ from sessionwarden import InvalidToken, SessionRevocationReason
 The SQLAlchemy integration is imported from `sessionwarden.sqlalchemy`, so importing
 `sessionwarden` never loads SQLAlchemy.
 
+## Usage
+
+This is the target shape of the API, written before the service and the SQLAlchemy layer are
+finished: they are built to make this example work. The example is a FastAPI application, but
+nothing in the library depends on FastAPI.
+
+The library has two independent parts: sessions (start one, refresh it, end it, revoke it,
+check an access token) and password login on top of them. Password login ends in
+`start_session`, and so does any other way of signing in the application adds later.
+
+### Models
+
+The application owns its tables. It declares the user key, with any name and type, and the
+link from a session to its user; the mixins add only the authentication columns.
+
+```python
+from sessionwarden.sqlalchemy import UserAuthMixin, UserSessionMixin
+
+
+class User(Base, UserAuthMixin):  # adds email, hashed_password, password_version...
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(50), unique=True)
+
+
+class UserSession(Base, UserSessionMixin):  # adds secrets, lifetimes, revocation
+    __tablename__ = "user_sessions"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+```
+
+The library finds the user key and the session's link to the user through SQLAlchemy, so it
+requires neither `id` nor `user_id` as names. Migrations stay with the application.
+
+### Configuration, once at startup
+
+The library reads no environment variables; the application passes its own settings.
+
+```python
+from sessionwarden import Argon2Hasher, AuthConfig
+
+auth_config = AuthConfig(
+    secret_key=settings.SECRET_KEY,
+    refresh_hmac_key=settings.REFRESH_HMAC_KEY,
+    refresh_secret_key=settings.REFRESH_SECRET_KEY,
+    email_fingerprint_key=settings.EMAIL_FINGERPRINT_KEY,
+    issuer=settings.JWT_ISSUER,
+    audience=settings.JWT_AUDIENCE,
+    access_token_ttl=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    session_idle_ttl=timedelta(days=settings.SESSION_IDLE_DAYS),
+    session_max_ttl=timedelta(days=settings.SESSION_MAX_DAYS),
+    refresh_reuse_grace=timedelta(seconds=settings.REFRESH_TOKEN_REUSE_GRACE_SECONDS),
+)
+
+# One hasher for the whole application: it owns a worker pool. Call shutdown() on exit.
+password_hasher = Argon2Hasher(
+    concurrency=settings.PASSWORD_HASH_CONCURRENCY,
+    max_queue=settings.PASSWORD_HASH_MAX_QUEUE,
+)
+```
+
+### The service, per request
+
+```python
+from sessionwarden import AuthService
+from sessionwarden.sqlalchemy import build_auth_service
+
+
+def get_auth_service(db_session: AsyncSession = Depends(get_session)) -> AuthService:
+    return build_auth_service(
+        db_session,
+        user_model=User,
+        session_model=UserSession,
+        config=auth_config,
+        password_hasher=password_hasher,
+    )
+```
+
+### Endpoints stay thin
+
+Schemas, rate limits, response headers and error formats belong to the application.
+
+```python
+@router.post("/login")
+async def login(data: UserLogin, request: Request, auth: AuthService = Depends(get_auth_service)):
+    pair = await auth.authenticate(
+        data.email, data.password, user_agent=request.headers.get("user-agent")
+    )
+    return TokenResponse(
+        access_token=pair.access_token,
+        refresh_token=pair.refresh_token,
+        expires_in=pair.expires_in,
+    )
+
+
+@router.post("/refresh")
+async def refresh(data: RefreshRequest, auth: AuthService = Depends(get_auth_service)):
+    pair = await auth.refresh(data.refresh_token)
+    return TokenResponse(...)
+
+
+@router.post("/logout", status_code=204)
+async def logout(data: RefreshRequest, auth: AuthService = Depends(get_auth_service)):
+    await auth.logout(data.refresh_token)
+```
+
+### Protected endpoints
+
+The HTTP part, reading the `Authorization` header, stays in the application. The library
+checks the token: signature, expiry, issuer and audience, the session it names, and that the
+session belongs to the token's user. It returns the application's own `User` and `UserSession`.
+
+```python
+async def get_auth_context(
+    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
+    auth: AuthService = Depends(get_auth_service),
+) -> AuthContext:
+    if credentials is None:
+        raise AuthenticationException("Authorization header missing")
+    user, user_session = await auth.resolve_access_token(credentials.credentials)
+    return AuthContext(user=user, user_session=user_session)
+```
+
+### Errors
+
+The library raises its own errors and never formats a response. The application maps them to
+its own, in one exception handler, so endpoints need no `try`/`except`:
+
+| Library error | Raised when |
+|---|---|
+| `InvalidCredentials` | login with an unknown email or a wrong password |
+| `CurrentPasswordIncorrect` | password change with a wrong current password |
+| `InvalidToken` | any rejected refresh or access token; the reason goes to the log only |
+| `UserNotFound` | the user behind a valid request no longer exists |
+| `SessionNotFound` | revoking a session that does not exist, belongs to another user or is no longer active |
+| `EmailAlreadyRegistered` | `ensure_email_available` finds the email taken |
+| `AuthServiceBusy` | the password hasher queue is full; a good fit for 503 with `Retry-After` |
+
+### Password change, sessions, registration
+
+```python
+await auth.change_password(user.id, data.current_password, data.new_password)
+
+# Active sessions, for a "where you are signed in" screen; the application marks the current one
+page = await auth.get_user_sessions(user.id, limit=limit, offset=offset)
+items = [to_response(s, is_current=s.id == context.user_session.id) for s in page.items]
+
+await auth.revoke_session(user.id, session_id)
+await auth.revoke_other_sessions(user.id, current_session_id=context.user_session.id)
+```
+
+A password change revokes every session of the user, the current one included.
+
+Registration stays in the application, since it creates the application's own rows. It takes
+two things from the library: `await auth.ensure_email_available(email)` and
+`await password_hasher.hash(password)`.
+
+### Other ways of signing in
+
+Any way of signing in ends in `start_session`, which password login also uses. The application
+proves who the user is in its own way and asks the library to start a session:
+
+```python
+user = ...  # identity verified by the application: an OAuth callback, a magic link code...
+pair = await auth.start_session(user, user_agent=request.headers.get("user-agent"))
+```
+
+Refresh, logout and revocation then work the same as after password login.
+
 ## Development
 
 ```bash
