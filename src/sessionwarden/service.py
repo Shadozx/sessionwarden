@@ -257,7 +257,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     async def _start_session(
         self, user: UserT, *, user_agent: str | None
     ) -> tuple[TokenPair, SessionT]:
-        now = self._clock()
+        now = self._now()
         user_key = self._user_store.key_of(user)
 
         await self._session_store.delete_expired_sessions(user_key, now)
@@ -297,7 +297,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             return None
 
         # Read after the lock, so a request that waited for it sees the time it actually acts at
-        now = self._clock()
+        now = self._now()
         fields = session_fields(user_session)
 
         if fields.revoked_at is not None:
@@ -323,6 +323,15 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         )
 
         return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
+
+    def _now(self) -> datetime:
+        now = self._clock()
+        # .timestamp() reads a naive time as local, which would shift token expiry by the
+        # server's offset from UTC
+        if now.utcoffset() is None:
+            raise ValueError("clock must return a timezone-aware datetime.")
+
+        return now
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of

@@ -1,4 +1,5 @@
 import dataclasses
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -45,6 +46,8 @@ CONFIG = AuthConfig(
 CODEC = TokenCodec(CONFIG)
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
+NAIVE_NOW = NOW.replace(tzinfo=None)
+NAIVE_CLOCK_PATTERN = f"^{re.escape('clock must return a timezone-aware datetime.')}$"
 ONE_DAY = timedelta(days=1)
 ONE_SECOND = timedelta(seconds=1)
 
@@ -210,6 +213,22 @@ class TestStartSession:
 
         assert expired.id not in session_store.sessions
         assert expiring_now.id in session_store.sessions
+
+    async def test_start_session_naive_clock_raises_value_error(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        clock: FakeClock,
+        user: FakeUser,
+    ):
+        clock.now = NAIVE_NOW
+
+        with pytest.raises(ValueError, match=NAIVE_CLOCK_PATTERN):
+            await service.start_session(user, user_agent=None)
+
+        assert session_store.sessions == {}
+        assert unit_of_work.commits == 0
 
     @staticmethod
     async def add_session(session_store: FakeSessionStore, *, expires_at: datetime) -> FakeSession:
@@ -655,6 +674,24 @@ class TestRefresh:
         assert clock_reads_at_lock == [0]
         assert active_session.rotated_at == active_session.last_used_at == NOW
         assert session_store.locked_ids == [active_session.id]
+
+    async def test_refresh_naive_clock_raises_value_error(
+        self,
+        service: AuthService[FakeUser, FakeSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        clock: FakeClock,
+        active_session: FakeSession,
+    ):
+        original_session = dataclasses.replace(active_session)
+        clock.now = NAIVE_NOW
+
+        with pytest.raises(ValueError, match=NAIVE_CLOCK_PATTERN):
+            await service.refresh(refresh_token_for(active_session))
+
+        assert active_session == original_session
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
 
     @pytest.mark.parametrize(
         ("session_age", "expected_remaining_lifetime"),
