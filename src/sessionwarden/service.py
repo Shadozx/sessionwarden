@@ -14,9 +14,13 @@ from sessionwarden.emails import fingerprint_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthServiceBusy,
+    CurrentPasswordIncorrect,
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordTooLong,
+    PasswordTooShort,
+    UserNotFound,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH, password_length
 from sessionwarden.protocols import (
@@ -254,6 +258,69 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         await self._unit_of_work.commit()
 
         logger.info("user_logout_success", session_id=str(fields.id), match=match.value)
+
+    async def change_password(
+        self, user_key: KeyT, *, current_password: str, new_password: str
+    ) -> None:
+        """Set a new password and revoke every session of the user, the current one included."""
+
+        new_password_length = password_length(new_password)
+        if new_password_length < self._config.min_password_length:
+            raise PasswordTooShort(self._config.min_password_length)
+        if new_password_length > MAX_PASSWORD_LENGTH:
+            raise PasswordTooLong(MAX_PASSWORD_LENGTH)
+
+        # No password this long can have been set, so it is wrong without asking Argon2
+        if password_length(current_password) > MAX_PASSWORD_LENGTH:
+            logger.warning("password_update_failed", user_id=user_key)
+
+            raise CurrentPasswordIncorrect
+
+        existing_user = await self._user_store.get_by_key(user_key)
+        if existing_user is None:
+            raise UserNotFound
+
+        # Kept apart from existing_user: the locked re-read below overwrites that object in
+        # place, hash and version alike.
+        verified_hash = password_fields(existing_user).hashed_password
+        verified_password_version = password_fields(existing_user).password_version
+
+        # Release the read transaction's connection before waiting for Argon2.
+        await self._unit_of_work.commit()
+
+        if not await self._password_hasher.verify(current_password, verified_hash):
+            logger.warning("password_update_failed", user_id=user_key)
+
+            raise CurrentPasswordIncorrect
+
+        new_hashed_password = await self._password_hasher.hash(new_password)
+
+        # Both passwords are handled without a lock so the slow hashing does not hold the user
+        # row. The re-read takes the lock to serialize password changes with logins and other
+        # password changes: if the password version changed after verification, the password
+        # checked here is no longer the current one.
+        locked_user = await self._user_store.get_by_key_for_update(user_key)
+        if locked_user is None:
+            raise UserNotFound
+
+        fields = password_fields(locked_user)
+        if fields.password_version != verified_password_version:
+            logger.warning("password_update_rejected_password_changed", user_id=user_key)
+
+            raise CurrentPasswordIncorrect
+
+        now = self._now()
+        fields.hashed_password = new_hashed_password
+        fields.password_changed_at = now
+        fields.password_version += 1
+
+        await self._user_store.update(locked_user)
+        revoked_count = await self._session_store.revoke_active(
+            user_key, now=now, reason=SessionRevocationReason.PASSWORD_CHANGED
+        )
+        await self._unit_of_work.commit()
+
+        logger.info("password_update_success", user_id=user_key, revoked_count=revoked_count)
 
     async def ensure_email_available(self, email: str) -> None:
         """Raise EmailAlreadyRegistered if the email belongs to a user; for registration."""

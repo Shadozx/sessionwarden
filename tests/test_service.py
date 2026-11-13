@@ -12,9 +12,13 @@ from sessionwarden.emails import fingerprint_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthServiceBusy,
+    CurrentPasswordIncorrect,
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordTooLong,
+    PasswordTooShort,
+    UserNotFound,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
@@ -1175,3 +1179,380 @@ class TestLogout:
             }
         ]
         assert unit_of_work.commits == 1
+
+
+NEW_PASSWORD = "new-correct-password"
+NEW_HASH = "new-password-hash"
+OTHER_USER_KEY = USER_KEY + 1
+# Commits of a successful password change: the read transaction before Argon2, then the change
+PASSWORD_CHANGE_COMMIT_COUNT = 2
+# Commits of a password change rejected after the read: only the read transaction
+REJECTED_PASSWORD_CHANGE_COMMIT_COUNT = 1
+
+
+async def add_active_session(session_store: FakeSessionStore, *, user_key: int) -> FakeUserSession:
+    return await session_store.create(
+        session_id=uuid4(),
+        user_key=user_key,
+        user_agent=None,
+        refresh_generation=INITIAL_REFRESH_GENERATION,
+        refresh_token_hash=hash_refresh_secret(REFRESH_SECRET),
+        created_at=NOW - ONE_DAY,
+        last_used_at=NOW - ONE_DAY,
+        expires_at=NOW + ONE_DAY,
+    )
+
+
+class TestChangePassword:
+    @pytest.fixture(autouse=True)
+    def new_hash(self, password_hasher: FakePasswordHasher) -> None:
+        password_hasher.hash_result = NEW_HASH
+
+    @pytest.mark.parametrize(
+        "session_count",
+        [pytest.param(0, id="no_sessions"), pytest.param(2, id="some_sessions")],
+    )
+    async def test_change_password_valid_passwords_sets_new_hash_and_revokes_sessions(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        session_count: int,
+    ):
+        sessions = [
+            await add_active_session(session_store, user_key=USER_KEY) for _ in range(session_count)
+        ]
+        original_password_version = user.password_version
+        states_at_commit: list[tuple[str, int, list[datetime | None]]] = []
+        unit_of_work.on_commit = lambda: states_at_commit.append(
+            (
+                user.hashed_password,
+                user.password_version,
+                [user_session.revoked_at for user_session in sessions],
+            )
+        )
+
+        with capture_logs() as logs:
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+            )
+
+        assert password_hasher.verify_calls == [(PASSWORD, STORED_HASH)]
+        assert password_hasher.hash_calls == [NEW_PASSWORD]
+        assert user.hashed_password == NEW_HASH
+        assert user.password_version == original_password_version + 1
+        assert user.password_changed_at == NOW
+        assert user_store.updated == [user]
+        assert user_store.locked_keys == [USER_KEY]
+        assert unit_of_work.commits == PASSWORD_CHANGE_COMMIT_COUNT
+        for user_session in sessions:
+            assert user_session.revoked_at == NOW
+            assert user_session.revoked_reason == SessionRevocationReason.PASSWORD_CHANGED
+        # The first commit only ends the read transaction; the change lands in the second
+        assert states_at_commit == [
+            (STORED_HASH, original_password_version, [None] * session_count),
+            (NEW_HASH, original_password_version + 1, [NOW] * session_count),
+        ]
+        assert logs == [
+            {
+                "event": "password_update_success",
+                "user_id": USER_KEY,
+                "revoked_count": session_count,
+                "log_level": "info",
+            }
+        ]
+
+    async def test_change_password_other_users_session_keeps_it_active(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+    ):
+        other_session = await add_active_session(session_store, user_key=OTHER_USER_KEY)
+
+        await service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+        )
+
+        assert other_session.revoked_at is None
+        assert other_session.revoked_reason is None
+
+    async def test_change_password_commits_before_verifying_password(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        commits_at_verify: list[int] = []
+        locks_at_verify: list[int] = []
+
+        def record_state() -> None:
+            commits_at_verify.append(unit_of_work.commits)
+            locks_at_verify.extend(user_store.locked_keys)
+
+        password_hasher.on_verify = record_state
+
+        await service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+        )
+
+        assert commits_at_verify == [REJECTED_PASSWORD_CHANGE_COMMIT_COUNT]
+        assert locks_at_verify == []
+
+    async def test_change_password_hashes_before_locking(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+    ):
+        locks_at_hash: list[list[int]] = []
+        password_hasher.on_hash = lambda: locks_at_hash.append(list(user_store.locked_keys))
+
+        await service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+        )
+
+        assert locks_at_hash == [[]]
+        assert user_store.locked_keys == [USER_KEY]
+
+    async def test_change_password_wrong_current_password_raises_current_password_incorrect(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+    ):
+        user_session = await add_active_session(session_store, user_key=USER_KEY)
+        password_hasher.verify_result = False
+
+        with capture_logs() as logs:
+            with pytest.raises(CurrentPasswordIncorrect):
+                await service.change_password(
+                    USER_KEY, current_password=WRONG_PASSWORD, new_password=NEW_PASSWORD
+                )
+
+        assert logs == [
+            {"event": "password_update_failed", "user_id": USER_KEY, "log_level": "warning"}
+        ]
+        assert password_hasher.verify_calls == [(WRONG_PASSWORD, STORED_HASH)]
+        assert password_hasher.hash_calls == []
+        assert user.hashed_password == STORED_HASH
+        assert user_store.locked_keys == []
+        assert user_store.updated == []
+        assert user_session.revoked_at is None
+        assert unit_of_work.commits == REJECTED_PASSWORD_CHANGE_COMMIT_COUNT
+
+    async def test_change_password_unknown_user_raises_user_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        with pytest.raises(UserNotFound):
+            await service.change_password(
+                OTHER_USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+            )
+
+        assert password_hasher.verify_calls == []
+        assert password_hasher.hash_calls == []
+        assert user_store.locked_keys == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        "operation",
+        [pytest.param("verify", id="verify"), pytest.param("hash", id="hash")],
+    )
+    async def test_change_password_full_hash_queue_raises_auth_service_busy(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        operation: str,
+    ):
+        error = AuthServiceBusy(PENDING_COUNT)
+        setattr(password_hasher, f"{operation}_error", error)
+
+        with pytest.raises(AuthServiceBusy) as exc_info:
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+            )
+
+        assert exc_info.value is error
+        assert user.hashed_password == STORED_HASH
+        assert user_store.locked_keys == []
+        assert user_store.updated == []
+        assert unit_of_work.commits == REJECTED_PASSWORD_CHANGE_COMMIT_COUNT
+
+    async def test_change_password_password_changed_after_verification_raises_current_password_incorrect(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+    ):
+        user_session = await add_active_session(session_store, user_key=USER_KEY)
+        changed_password_version = user.password_version + 1
+
+        def change_password(key: int) -> None:
+            # As populate_existing does: the locked re-read overwrites the same object
+            user.hashed_password = CHANGED_HASH
+            user.password_version = changed_password_version
+
+        user_store.on_lock = change_password
+
+        with capture_logs() as logs:
+            with pytest.raises(CurrentPasswordIncorrect):
+                await service.change_password(
+                    USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+                )
+
+        assert logs == [
+            {
+                "event": "password_update_rejected_password_changed",
+                "user_id": USER_KEY,
+                "log_level": "warning",
+            }
+        ]
+        assert user.hashed_password == CHANGED_HASH
+        assert user.password_version == changed_password_version
+        assert user_store.updated == []
+        assert user_session.revoked_at is None
+        assert unit_of_work.commits == REJECTED_PASSWORD_CHANGE_COMMIT_COUNT
+
+    async def test_change_password_user_deleted_after_verification_raises_user_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        user_session = await add_active_session(session_store, user_key=USER_KEY)
+
+        def delete_user(key: int) -> None:
+            del user_store.users[key]
+
+        user_store.on_lock = delete_user
+
+        with pytest.raises(UserNotFound):
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+            )
+
+        assert user_store.updated == []
+        assert user_session.revoked_at is None
+        assert unit_of_work.commits == REJECTED_PASSWORD_CHANGE_COMMIT_COUNT
+
+    async def test_change_password_revocation_failure_skips_commit(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        error = RuntimeError("Session revocation failed")
+
+        async def fail_revocation(*args: object, **kwargs: object) -> int:
+            raise error
+
+        monkeypatch.setattr(session_store, "revoke_active", fail_revocation)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+            )
+
+        assert exc_info.value is error
+        assert unit_of_work.commits == REJECTED_PASSWORD_CHANGE_COMMIT_COUNT
+
+    @pytest.mark.parametrize(
+        "new_password",
+        [
+            pytest.param("n" * CONFIG.min_password_length, id="min_length"),
+            pytest.param("n" * MAX_PASSWORD_LENGTH, id="max_length"),
+        ],
+    )
+    async def test_change_password_new_password_at_length_limit_sets_new_hash(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user: FakeUser,
+        new_password: str,
+    ):
+        await service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=new_password
+        )
+
+        assert password_hasher.hash_calls == [new_password]
+        assert user.hashed_password == NEW_HASH
+
+    @pytest.mark.parametrize(
+        ("new_password", "error_class", "limit_name", "limit"),
+        [
+            pytest.param(
+                "n" * (CONFIG.min_password_length - 1),
+                PasswordTooShort,
+                "min_length",
+                CONFIG.min_password_length,
+                id="too_short",
+            ),
+            pytest.param(
+                "n" * (MAX_PASSWORD_LENGTH + 1),
+                PasswordTooLong,
+                "max_length",
+                MAX_PASSWORD_LENGTH,
+                id="too_long",
+            ),
+        ],
+    )
+    async def test_change_password_new_password_out_of_limits_raises_length_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        new_password: str,
+        error_class: type[Exception],
+        limit_name: str,
+        limit: int,
+    ):
+        with pytest.raises(error_class) as exc_info:
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=new_password
+            )
+
+        assert getattr(exc_info.value, limit_name) == limit
+        assert password_hasher.verify_calls == []
+        assert password_hasher.hash_calls == []
+        assert user.hashed_password == STORED_HASH
+        assert user_store.locked_keys == []
+        assert unit_of_work.commits == 0
+
+    async def test_change_password_current_password_longer_than_max_raises_current_password_incorrect(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(CurrentPasswordIncorrect):
+                await service.change_password(
+                    USER_KEY,
+                    current_password="p" * (MAX_PASSWORD_LENGTH + 1),
+                    new_password=NEW_PASSWORD,
+                )
+
+        assert logs == [
+            {"event": "password_update_failed", "user_id": USER_KEY, "log_level": "warning"}
+        ]
+        assert password_hasher.verify_calls == []
+        assert unit_of_work.commits == 0

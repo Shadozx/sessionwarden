@@ -178,7 +178,9 @@ its own, in one exception handler, so endpoints need no `try`/`except`:
 ### Password change, sessions, registration
 
 ```python
-await auth.change_password(user.id, data.current_password, data.new_password)
+await auth.change_password(
+    user.id, current_password=data.current_password, new_password=data.new_password
+)
 
 # Active sessions, for a "where you are signed in" screen; the application marks the current one
 page = await auth.get_user_sessions(user.id, limit=limit, offset=offset)
