@@ -271,6 +271,45 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         logger.info("user_logout_success", session_id=str(fields.id), match=match.value)
 
+    async def resolve_access_token(self, token: str) -> tuple[UserT, SessionT]:
+        """The user and the active session an access token belongs to.
+
+        Any reason to reject the token raises InvalidToken; the reason goes to the log only, so
+        the application cannot tell the client which check failed.
+        """
+
+        now = self._now()
+        claims = self._codec.decode_access_token(token, now=now)
+
+        session_id = self._session_id_from_claim(claims["sid"])
+        if session_id is None:
+            # The token is signed, so only a holder of the key could write it: a leaked key or
+            # one shared with something else. The claim itself is not logged, as it is arbitrary
+            logger.warning("token_rejected_malformed_session_id")
+
+            raise InvalidToken
+
+        found = await self._session_store.get_active_with_user(session_id, now)
+        if found is None:
+            logger.warning("token_rejected_session_inactive", session_id=str(session_id))
+
+            raise InvalidToken
+
+        user_session, user = found
+        user_key = self._session_store.user_key_of(user_session)
+        # Compared as strings, the way the claim was written
+        if claims["sub"] != str(user_key):
+            logger.warning(
+                "token_rejected_session_user_mismatch",
+                session_id=str(session_id),
+                user_id=user_key,
+                token_user_id=claims["sub"],
+            )
+
+            raise InvalidToken
+
+        return user, user_session
+
     async def change_password(
         self, user_key: KeyT, *, current_password: str, new_password: str
     ) -> None:
@@ -473,6 +512,15 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         )
 
         return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
+
+    @staticmethod
+    def _session_id_from_claim(session_claim: object) -> UUID | None:
+        if not isinstance(session_claim, str):
+            return None
+        try:
+            return UUID(session_claim)
+        except ValueError:
+            return None
 
     def _email_fingerprint(self, email: str) -> str:
         return fingerprint_email(email, key=self._config.email_fingerprint_key)

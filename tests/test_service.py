@@ -2,7 +2,7 @@ import dataclasses
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from structlog.testing import capture_logs
@@ -35,7 +35,7 @@ from tests.fakes import (
     FakeUserSession,
     FakeUserStore,
 )
-from tests.jwt_helpers import read_jwt_claims
+from tests.jwt_helpers import encode_test_jwt, read_jwt_claims
 
 ACCESS_TOKEN_TTL = timedelta(minutes=7)
 SESSION_IDLE_TTL = timedelta(days=7)
@@ -1832,3 +1832,169 @@ class TestRevokeOtherSessions:
                 "log_level": "info",
             }
         ]
+
+
+def access_token_for(user_session: FakeUserSession, *, user_id: str = str(USER_KEY)) -> str:
+    return CODEC.create_access_token(user_id=user_id, session_id=user_session.id, now=NOW)
+
+
+def access_token_with_session_claim(session_claim: object) -> str:
+    claims = {
+        **read_jwt_claims(
+            CODEC.create_access_token(user_id=str(USER_KEY), session_id=uuid4(), now=NOW)
+        ),
+        "sid": session_claim,
+    }
+
+    return encode_test_jwt(claims, CONFIG.secret_key)
+
+
+def inactive_log(session_id: UUID) -> dict[str, object]:
+    return {
+        "event": "token_rejected_session_inactive",
+        "session_id": str(session_id),
+        "log_level": "warning",
+    }
+
+
+class TestResolveAccessToken:
+    async def test_resolve_access_token_active_session_returns_user_and_session(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        active_session: FakeUserSession,
+    ):
+        with capture_logs() as logs:
+            resolved = await service.resolve_access_token(access_token_for(active_session))
+
+        resolved_user, resolved_session = resolved
+        assert resolved_user is user
+        assert resolved_session is active_session
+        assert unit_of_work.commits == 0
+        assert logs == []
+
+    async def test_resolve_access_token_token_from_started_session_returns_that_session(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        user: FakeUser,
+    ):
+        tokens = await service.start_session(user, user_agent=None)
+
+        resolved = await service.resolve_access_token(tokens.access_token)
+
+        assert resolved == (user, only_session(session_store))
+
+    @pytest.mark.parametrize("make_state", UNAVAILABLE_STATES)
+    async def test_resolve_access_token_unavailable_session_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        active_session: FakeUserSession,
+        make_state: Callable[[FakeUserSession], None],
+    ):
+        make_state(active_session)
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(access_token_for(active_session))
+
+        assert logs == [inactive_log(active_session.id)]
+
+    async def test_resolve_access_token_unknown_session_raises_invalid_token(
+        self, service: AuthService[FakeUser, FakeUserSession, int], active_session: FakeUserSession
+    ):
+        unknown_session = dataclasses.replace(active_session, id=uuid4())
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(access_token_for(unknown_session))
+
+        assert logs == [inactive_log(unknown_session.id)]
+
+    async def test_resolve_access_token_deleted_user_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        user_store: FakeUserStore,
+        active_session: FakeUserSession,
+    ):
+        del user_store.users[USER_KEY]
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(access_token_for(active_session))
+
+        assert logs == [inactive_log(active_session.id)]
+
+    async def test_resolve_access_token_other_users_session_raises_invalid_token(
+        self, service: AuthService[FakeUser, FakeUserSession, int], active_session: FakeUserSession
+    ):
+        token_user_id = str(OTHER_USER_KEY)
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(
+                    access_token_for(active_session, user_id=token_user_id)
+                )
+
+        assert logs == [
+            {
+                "event": "token_rejected_session_user_mismatch",
+                "session_id": str(active_session.id),
+                "user_id": USER_KEY,
+                "token_user_id": token_user_id,
+                "log_level": "warning",
+            }
+        ]
+
+    async def test_resolve_access_token_expired_token_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        clock: FakeClock,
+        active_session: FakeUserSession,
+    ):
+        token = access_token_for(active_session)
+        clock.now = NOW + ACCESS_TOKEN_TTL
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(token)
+
+        assert logs == []
+
+    @pytest.mark.parametrize(
+        "session_claim",
+        [pytest.param(42, id="number"), pytest.param("not-a-uuid", id="not_a_uuid")],
+    )
+    async def test_resolve_access_token_invalid_session_claim_raises_invalid_token(
+        self, service: AuthService[FakeUser, FakeUserSession, int], session_claim: object
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.resolve_access_token(access_token_with_session_claim(session_claim))
+
+        assert logs == [{"event": "token_rejected_malformed_session_id", "log_level": "warning"}]
+
+    @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
+    async def test_resolve_access_token_malformed_token_raises_invalid_token(
+        self, service: AuthService[FakeUser, FakeUserSession, int], token: str
+    ):
+        with pytest.raises(InvalidToken):
+            await service.resolve_access_token(token)
+
+    async def test_resolve_access_token_refresh_token_raises_invalid_token(
+        self, service: AuthService[FakeUser, FakeUserSession, int], active_session: FakeUserSession
+    ):
+        with pytest.raises(InvalidToken):
+            await service.resolve_access_token(refresh_token_for(active_session))
+
+    async def test_resolve_access_token_naive_clock_raises_value_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        clock: FakeClock,
+        active_session: FakeUserSession,
+    ):
+        clock.now = NAIVE_NOW
+
+        with pytest.raises(ValueError, match=NAIVE_CLOCK_PATTERN):
+            await service.resolve_access_token(access_token_for(active_session))

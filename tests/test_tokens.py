@@ -70,8 +70,13 @@ JWT_SEGMENT_COUNT = 3
 # The order is part of the format: the same input must give the same token string
 SERVER_CLAIMS_IN_ORDER = ["sub", "sid", "exp", "iat", "iss", "aud"]
 HALF_A_SECOND_IN_MICROSECONDS = 500_000
+HALF_A_SECOND = timedelta(microseconds=HALF_A_SECOND_IN_MICROSECONDS)
 # Keeps an issue time safely in the past, whatever the clock reads
+# Fixed and long past, so a check against the system clock instead of the given time fails
+NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
 ISSUED_AT_MARGIN = timedelta(seconds=1)
+# Written out rather than imported, so dropping a claim from the library list fails a test
+EXPECTED_REQUIRED_CLAIMS = ["sub", "sid", "exp", "iat", "iss", "aud"]
 FUTURE_ISSUE_OFFSET = timedelta(hours=1)
 NON_STRING_SUBJECT = 1
 OTHER_SIGNING_ALGORITHMS = ["HS384", "HS512", UNSECURED_ALGORITHM]
@@ -203,9 +208,7 @@ class TestParseRefreshToken:
     def test_parse_refresh_token_access_token_returns_none(
         self, codec: TokenCodec, session_id: UUID
     ):
-        access_token = codec.create_access_token(
-            user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-        )
+        access_token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
         assert parse_refresh_token(access_token) is None
 
@@ -231,11 +234,9 @@ class TestTokenCodec:
         def test_create_access_token_contains_user_and_session(
             self, codec: TokenCodec, session_id: UUID
         ):
-            token = codec.create_access_token(
-                user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-            )
+            token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
-            claims = codec.decode_access_token(token)
+            claims = codec.decode_access_token(token, now=NOW)
 
             assert claims["sub"] == USER_ID
             assert claims["sid"] == str(session_id)
@@ -243,7 +244,7 @@ class TestTokenCodec:
         def test_create_access_token_sets_issued_at_and_expiration(
             self, codec: TokenCodec, session_id: UUID
         ):
-            now = datetime.now(UTC)
+            now = NOW
 
             claims = read_jwt_claims(
                 codec.create_access_token(user_id=USER_ID, session_id=session_id, now=now)
@@ -255,7 +256,7 @@ class TestTokenCodec:
         def test_create_access_token_fractional_now_keeps_fractional_time_claims(
             self, codec: TokenCodec, session_id: UUID
         ):
-            now = datetime.now(UTC).replace(microsecond=HALF_A_SECOND_IN_MICROSECONDS)
+            now = NOW.replace(microsecond=HALF_A_SECOND_IN_MICROSECONDS)
 
             claims = read_jwt_claims(
                 codec.create_access_token(user_id=USER_ID, session_id=session_id, now=now)
@@ -267,9 +268,7 @@ class TestTokenCodec:
         def test_create_access_token_contains_only_server_claims(
             self, codec: TokenCodec, session_id: UUID
         ):
-            token = codec.create_access_token(
-                user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-            )
+            token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
             assert list(read_jwt_claims(token)) == SERVER_CLAIMS_IN_ORDER
 
@@ -277,9 +276,7 @@ class TestTokenCodec:
             self, codec: TokenCodec, session_id: UUID
         ):
             claims = read_jwt_claims(
-                codec.create_access_token(
-                    user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-                )
+                codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
             )
 
             assert claims["iss"] == TEST_CONFIG.issuer
@@ -288,9 +285,7 @@ class TestTokenCodec:
         def test_create_access_token_returns_standard_signed_jwt(
             self, codec: TokenCodec, session_id: UUID
         ):
-            token = codec.create_access_token(
-                user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-            )
+            token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
             assert len(token.split(".")) == JWT_SEGMENT_COUNT
             assert read_jwt_header(token)["alg"] == TEST_CONFIG.jwt_algorithm
@@ -307,22 +302,22 @@ class TestTokenCodec:
             )
             codec = TokenCodec(config)
 
-            token = codec.create_access_token(
-                user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-            )
+            token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
             assert read_jwt_header(token)["alg"] == CONFIGURED_OTHER_ALGORITHM
-            assert codec.decode_access_token(token)["sub"] == USER_ID
+            assert codec.decode_access_token(token, now=NOW)["sub"] == USER_ID
 
     class TestDecodeAccessToken:
         # Valid in every claim, so a test that breaks exactly one of them tests exactly that one
         @pytest.fixture
-        def valid_claims(self) -> dict:
-            expires_at = datetime.now(UTC) + TEST_CONFIG.access_token_ttl
+        def valid_claims(self, session_id: UUID) -> dict:
+            expires_at = NOW + TEST_CONFIG.access_token_ttl
 
             return {
                 "sub": USER_ID,
+                "sid": str(session_id),
                 "exp": expires_at.timestamp(),
+                "iat": NOW.timestamp(),
                 "iss": TEST_CONFIG.issuer,
                 "aud": TEST_CONFIG.audience,
             }
@@ -330,14 +325,17 @@ class TestTokenCodec:
         def test_decode_access_token_original_token_returns_original_claims(self):
             codec = TokenCodec(ORIGINAL_CONFIG)
 
-            assert codec.decode_access_token(ORIGINAL_ACCESS_TOKEN) == ORIGINAL_ACCESS_CLAIMS
+            assert (
+                codec.decode_access_token(ORIGINAL_ACCESS_TOKEN, now=ORIGINAL_ISSUED_AT)
+                == ORIGINAL_ACCESS_CLAIMS
+            )
 
         def test_decode_access_token_valid_claims_returns_payload(
             self, codec: TokenCodec, valid_claims: dict
         ):
             token = encode_test_jwt(valid_claims, TEST_CONFIG.secret_key)
 
-            assert codec.decode_access_token(token) == valid_claims
+            assert codec.decode_access_token(token, now=NOW) == valid_claims
 
         def test_decode_access_token_foreign_signature_raises_invalid_token(
             self, codec: TokenCodec, valid_claims: dict
@@ -346,23 +344,85 @@ class TestTokenCodec:
             assert read_jwt_claims(foreign_token)["sub"] == USER_ID
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(foreign_token)
+                codec.decode_access_token(foreign_token, now=NOW)
 
-        def test_decode_access_token_missing_exp_raises_invalid_token(
-            self, codec: TokenCodec, valid_claims: dict
+        @pytest.mark.parametrize("claim", EXPECTED_REQUIRED_CLAIMS)
+        def test_decode_access_token_missing_claim_raises_invalid_token(
+            self, codec: TokenCodec, valid_claims: dict, claim: str
         ):
-            token = encode_test_jwt(without_claim(valid_claims, "exp"), TEST_CONFIG.secret_key)
+            token = encode_test_jwt(without_claim(valid_claims, claim), TEST_CONFIG.secret_key)
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
+
+        @pytest.mark.parametrize(
+            ("expires_in", "is_valid"),
+            [
+                pytest.param(ISSUED_AT_MARGIN, True, id="one_second_left"),
+                pytest.param(timedelta(0), False, id="expiring_now"),
+                # Cut to whole seconds, as PyJWT does: half a second left counts as none
+                pytest.param(HALF_A_SECOND, False, id="half_a_second_left"),
+            ],
+        )
+        def test_decode_access_token_expiry_boundary_checked_against_given_time(
+            self, codec: TokenCodec, valid_claims: dict, expires_in: timedelta, is_valid: bool
+        ):
+            claims = {**valid_claims, "exp": (NOW + expires_in).timestamp()}
+            token = encode_test_jwt(claims, TEST_CONFIG.secret_key)
+
+            if is_valid:
+                assert codec.decode_access_token(token, now=NOW) == claims
+            else:
+                with pytest.raises(InvalidToken):
+                    codec.decode_access_token(token, now=NOW)
+
+        def test_decode_access_token_issued_one_second_later_raises_invalid_token(
+            self, codec: TokenCodec, valid_claims: dict
+        ):
+            claims = {**valid_claims, "iat": (NOW + ISSUED_AT_MARGIN).timestamp()}
+            token = encode_test_jwt(claims, TEST_CONFIG.secret_key)
+
+            with pytest.raises(InvalidToken):
+                codec.decode_access_token(token, now=NOW)
+
+        @pytest.mark.parametrize(
+            ("not_before", "is_valid"),
+            [
+                pytest.param(timedelta(0), True, id="valid_from_now"),
+                pytest.param(ISSUED_AT_MARGIN, False, id="valid_from_one_second_later"),
+            ],
+        )
+        def test_decode_access_token_not_before_checked_against_given_time(
+            self, codec: TokenCodec, valid_claims: dict, not_before: timedelta, is_valid: bool
+        ):
+            claims = {**valid_claims, "nbf": (NOW + not_before).timestamp()}
+            token = encode_test_jwt(claims, TEST_CONFIG.secret_key)
+
+            if is_valid:
+                assert codec.decode_access_token(token, now=NOW) == claims
+            else:
+                with pytest.raises(InvalidToken):
+                    codec.decode_access_token(token, now=NOW)
+
+        @pytest.mark.parametrize("claim", ["exp", "iat", "nbf"])
+        @pytest.mark.parametrize(
+            "value",
+            [pytest.param("soon", id="text"), pytest.param([1], id="list")],
+        )
+        def test_decode_access_token_non_numeric_time_claim_raises_invalid_token(
+            self, codec: TokenCodec, valid_claims: dict, claim: str, value: object
+        ):
+            token = encode_test_jwt(
+                replace_claim(valid_claims, claim, value), TEST_CONFIG.secret_key
+            )
+
+            with pytest.raises(InvalidToken):
+                codec.decode_access_token(token, now=NOW)
 
         def test_decode_access_token_fractional_time_claims_returns_payload(
             self, codec: TokenCodec, valid_claims: dict
         ):
-            issued_at = (
-                datetime.now(UTC).replace(microsecond=HALF_A_SECOND_IN_MICROSECONDS)
-                - ISSUED_AT_MARGIN
-            )
+            issued_at = NOW.replace(microsecond=HALF_A_SECOND_IN_MICROSECONDS) - ISSUED_AT_MARGIN
             expires_at = issued_at + TEST_CONFIG.access_token_ttl
             claims = {**valid_claims, "iat": issued_at.timestamp(), "exp": expires_at.timestamp()}
             assert not claims["iat"].is_integer()
@@ -370,19 +430,19 @@ class TestTokenCodec:
 
             token = encode_test_jwt(claims, TEST_CONFIG.secret_key)
 
-            assert codec.decode_access_token(token) == claims
+            assert codec.decode_access_token(token, now=NOW) == claims
 
         def test_decode_access_token_future_iat_raises_invalid_token(
             self, codec: TokenCodec, valid_claims: dict
         ):
-            issued_at = datetime.now(UTC) + FUTURE_ISSUE_OFFSET
+            issued_at = NOW + FUTURE_ISSUE_OFFSET
             expires_at = issued_at + TEST_CONFIG.access_token_ttl
             claims = {**valid_claims, "iat": issued_at.timestamp(), "exp": expires_at.timestamp()}
 
             token = encode_test_jwt(claims, TEST_CONFIG.secret_key)
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
 
         def test_decode_access_token_non_string_subject_raises_invalid_token(
             self, codec: TokenCodec, valid_claims: dict
@@ -392,7 +452,7 @@ class TestTokenCodec:
             )
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
 
         @pytest.mark.parametrize(
             "break_claims", ISSUER_AUDIENCE_DEFECTS.values(), ids=ISSUER_AUDIENCE_DEFECTS.keys()
@@ -403,7 +463,7 @@ class TestTokenCodec:
             token = encode_test_jwt(break_claims(valid_claims), TEST_CONFIG.secret_key)
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
 
         @pytest.mark.parametrize("algorithm", OTHER_SIGNING_ALGORITHMS)
         def test_decode_access_token_other_algorithm_raises_invalid_token(
@@ -413,25 +473,25 @@ class TestTokenCodec:
             assert read_jwt_header(token)["alg"] == algorithm
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
 
         @pytest.mark.parametrize("token", MALFORMED_TOKENS)
         def test_decode_access_token_malformed_token_raises_invalid_token(
             self, codec: TokenCodec, token: str
         ):
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(token)
+                codec.decode_access_token(token, now=NOW)
 
         def test_decode_access_token_expired_raises_invalid_token(
             self, codec: TokenCodec, session_id: UUID
         ):
-            issued_long_ago = datetime.now(UTC) - TEST_CONFIG.access_token_ttl - ISSUED_AT_MARGIN
+            issued_long_ago = NOW - TEST_CONFIG.access_token_ttl - ISSUED_AT_MARGIN
             expired_token = codec.create_access_token(
                 user_id=USER_ID, session_id=session_id, now=issued_long_ago
             )
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(expired_token)
+                codec.decode_access_token(expired_token, now=NOW)
 
         def test_decode_access_token_refresh_token_raises_invalid_token(
             self, codec: TokenCodec, session_id: UUID
@@ -439,17 +499,17 @@ class TestTokenCodec:
             refresh_token = codec.create_refresh_token(session_id, REFRESH_SECRET)
 
             with pytest.raises(InvalidToken):
-                codec.decode_access_token(refresh_token)
+                codec.decode_access_token(refresh_token, now=NOW)
 
         def test_decode_access_token_rotated_secret_key_raises_invalid_token(
             self, codec: TokenCodec, session_id: UUID
         ):
-            token = codec.create_access_token(
-                user_id=USER_ID, session_id=session_id, now=datetime.now(UTC)
-            )
+            token = codec.create_access_token(user_id=USER_ID, session_id=session_id, now=NOW)
 
             with pytest.raises(InvalidToken):
-                TokenCodec(rotate_key(TEST_CONFIG, "secret_key")).decode_access_token(token)
+                TokenCodec(rotate_key(TEST_CONFIG, "secret_key")).decode_access_token(
+                    token, now=NOW
+                )
 
         @pytest.mark.parametrize(
             "field_name", ["refresh_hmac_key", "refresh_secret_key", "email_fingerprint_key"]
@@ -460,7 +520,7 @@ class TestTokenCodec:
             token = encode_test_jwt(valid_claims, TEST_CONFIG.secret_key)
             rotated_codec = TokenCodec(rotate_key(TEST_CONFIG, field_name))
 
-            assert rotated_codec.decode_access_token(token) == valid_claims
+            assert rotated_codec.decode_access_token(token, now=NOW) == valid_claims
 
     class TestDeriveRefreshSecret:
         def test_derive_refresh_secret_original_session_returns_original_secret(self):

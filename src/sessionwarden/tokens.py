@@ -17,6 +17,9 @@ import jwt
 from sessionwarden.config import AuthConfig
 from sessionwarden.errors import InvalidToken
 
+# Every claim create_access_token writes; a token without one of them was not issued here
+ACCESS_TOKEN_REQUIRED_CLAIMS = ("sub", "sid", "exp", "iat", "iss", "aud")
+
 REFRESH_TOKEN_PART_COUNT = 3
 # A token this library issues is 145 characters; anything far longer is not one of its tokens
 # and is rejected before it is split or hashed
@@ -85,9 +88,18 @@ class TokenCodec:
 
         return jwt.encode(claims, self._config.secret_key, algorithm=self._config.jwt_algorithm)
 
-    def decode_access_token(self, token: str) -> dict[str, Any]:
+    def decode_access_token(self, token: str, *, now: datetime) -> dict[str, Any]:
+        """Claims of a valid access token at the given time; InvalidToken otherwise.
+
+        The time claims are checked against now rather than the system clock, so the caller
+        owns time here too. The check is the one PyJWT 2.15 makes: each time claim is cut to
+        whole seconds with int(), a token expires once int(exp) <= now, and a token issued or
+        made valid in the future (int(iat) > now, int(nbf) > now) is rejected. The library never
+        writes nbf, but a token that has it is held to it.
+        """
+
         try:
-            return jwt.decode(
+            claims: dict[str, Any] = jwt.decode(
                 token,
                 self._config.secret_key,
                 algorithms=[self._config.jwt_algorithm],
@@ -96,10 +108,30 @@ class TokenCodec:
                 # issuer and audience already reject a missing claim, require makes it explicit.
                 # strict_aud stays off: only this library mints tokens, and it always writes a
                 # string.
-                options={"require": ["exp", "iss", "aud"]},
+                options={
+                    "require": list(ACCESS_TOKEN_REQUIRED_CLAIMS),
+                    "verify_exp": False,
+                    "verify_iat": False,
+                    "verify_nbf": False,
+                },
             )
         except jwt.PyJWTError as err:
             raise InvalidToken from err
+
+        try:
+            expires_at = int(claims["exp"])
+            issued_at = int(claims["iat"])
+            not_before = int(claims["nbf"]) if "nbf" in claims else None
+        except (ValueError, TypeError, OverflowError) as err:
+            raise InvalidToken from err
+
+        timestamp = now.timestamp()
+        if expires_at <= timestamp or issued_at > timestamp:
+            raise InvalidToken
+        if not_before is not None and not_before > timestamp:
+            raise InvalidToken
+
+        return claims
 
     def derive_refresh_secret(self, session_id: UUID, generation: int) -> str:
         message = f"refresh-secret:{session_id}:{generation}"
