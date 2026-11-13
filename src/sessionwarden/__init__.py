@@ -25,11 +25,12 @@ from sessionwarden.passwords import (
     normalize_password,
     password_length,
 )
-from sessionwarden.service import AuthService, SessionPage
+from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
 from sessionwarden.tokens import TokenPair
 
 __all__ = [
     "MAX_PASSWORD_LENGTH",
+    "MAX_SESSION_PAGE_LIMIT",
     "Argon2Hasher",
     "AuthConfig",
     "AuthError",

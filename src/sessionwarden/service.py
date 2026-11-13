@@ -49,6 +49,9 @@ from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, par
 
 logger = structlog.get_logger()
 
+# One page is one query; an application may set a lower limit of its own
+MAX_SESSION_PAGE_LIMIT = 500
+
 
 @dataclass(frozen=True)
 class ResolvedRefreshToken(Generic[SessionT]):
@@ -376,6 +379,8 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         if limit < 1:
             raise ValueError("limit must be at least 1.")
+        if limit > MAX_SESSION_PAGE_LIMIT:
+            raise ValueError(f"limit must not exceed {MAX_SESSION_PAGE_LIMIT}.")
         if offset < 0:
             raise ValueError("offset must not be negative.")
 

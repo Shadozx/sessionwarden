@@ -24,7 +24,7 @@ from sessionwarden.errors import (
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION
-from sessionwarden.service import AuthService, SessionPage
+from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 from tests.fakes import (
     FakeClock,
@@ -1586,6 +1586,8 @@ def keep_active(user_session: FakeUserSession) -> None:
 
 
 SESSION_PAGE_LIMIT = 2
+# The same as the Query(le=500) of the source, so its responses stay the same
+EXPECTED_MAX_SESSION_PAGE_LIMIT = 500
 
 
 async def add_sessions_by_recency(
@@ -1671,6 +1673,12 @@ class TestGetUserSessions:
         ("limit", "offset", "message"),
         [
             pytest.param(0, 0, "limit must be at least 1.", id="zero_limit"),
+            pytest.param(
+                MAX_SESSION_PAGE_LIMIT + 1,
+                0,
+                f"limit must not exceed {MAX_SESSION_PAGE_LIMIT}.",
+                id="limit_above_max",
+            ),
             pytest.param(1, -1, "offset must not be negative.", id="negative_offset"),
         ],
     )
@@ -1683,6 +1691,22 @@ class TestGetUserSessions:
     ):
         with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
             await service.get_user_sessions(USER_KEY, limit=limit, offset=offset)
+
+    async def test_get_user_sessions_max_limit_returns_page(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+    ):
+        sessions = await add_sessions_by_recency(session_store, SESSION_PAGE_LIMIT)
+
+        page = await service.get_user_sessions(USER_KEY, limit=MAX_SESSION_PAGE_LIMIT, offset=0)
+
+        assert page == SessionPage(
+            items=sessions, limit=MAX_SESSION_PAGE_LIMIT, offset=0, has_more=False
+        )
+
+    def test_get_user_sessions_max_limit_equals_documented_value(self):
+        assert MAX_SESSION_PAGE_LIMIT == EXPECTED_MAX_SESSION_PAGE_LIMIT
 
 
 class TestRevokeSession:
