@@ -16,8 +16,9 @@ ALLOWED_JWT_ALGORITHMS = ("HS256", "HS384", "HS512")
 # An HMAC key shorter than the hash output weakens the signature (RFC 7518, section 3.2)
 MIN_SECRET_KEY_BYTES_BY_ALGORITHM = {"HS256": 32, "HS384": 48, "HS512": 64}
 
-DEFAULT_MIN_PASSWORD_LENGTH = 15
-MIN_PASSWORD_LENGTH_FLOOR = 8
+# Both the default and the lowest allowed minimum: the library has no second factor, and a
+# password alone needs at least 15 characters (NIST SP 800-63B rev. 4)
+MIN_PASSWORD_LENGTH_FLOOR = 15
 MAX_PASSWORD_LENGTH = 128
 
 LIFETIME_FIELD_NAMES = ("access_token_ttl", "session_idle_ttl", "session_max_ttl")
@@ -40,8 +41,7 @@ class AuthConfig:
     session_max_ttl: timedelta = timedelta(days=90)
     refresh_reuse_grace: timedelta = timedelta(seconds=30)
 
-    min_password_length: int = DEFAULT_MIN_PASSWORD_LENGTH
-    mfa_required: bool = False
+    min_password_length: int = MIN_PASSWORD_LENGTH_FLOOR
 
     def __post_init__(self) -> None:
         self._check_keys()
@@ -96,9 +96,3 @@ class AuthConfig:
             raise ValueError(f"min_password_length must be at least {MIN_PASSWORD_LENGTH_FLOOR}.")
         if self.min_password_length > MAX_PASSWORD_LENGTH:
             raise ValueError(f"min_password_length must not exceed {MAX_PASSWORD_LENGTH}.")
-        # A shorter minimum is acceptable only when a second factor protects the account
-        if self.min_password_length < DEFAULT_MIN_PASSWORD_LENGTH and not self.mfa_required:
-            raise ValueError(
-                f"min_password_length below {DEFAULT_MIN_PASSWORD_LENGTH} "
-                "requires mfa_required=True."
-            )

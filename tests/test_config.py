@@ -6,7 +6,6 @@ from itertools import combinations
 import pytest
 
 from sessionwarden.config import (
-    DEFAULT_MIN_PASSWORD_LENGTH,
     FORBIDDEN_SECRETS,
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH_FLOOR,
@@ -61,8 +60,7 @@ DEFAULT_SESSION_IDLE_TTL = timedelta(days=30)
 DEFAULT_SESSION_MAX_TTL = timedelta(days=90)
 DEFAULT_REFRESH_REUSE_GRACE = timedelta(seconds=30)
 EXPECTED_MIN_SECRET_LENGTH = 32
-EXPECTED_DEFAULT_MIN_PASSWORD_LENGTH = 15
-EXPECTED_MIN_PASSWORD_LENGTH_FLOOR = 8
+EXPECTED_MIN_PASSWORD_LENGTH_FLOOR = 15
 EXPECTED_MAX_PASSWORD_LENGTH = 128
 
 
@@ -83,12 +81,10 @@ class TestAuthConfig:
         assert config.session_idle_ttl == DEFAULT_SESSION_IDLE_TTL
         assert config.session_max_ttl == DEFAULT_SESSION_MAX_TTL
         assert config.refresh_reuse_grace == DEFAULT_REFRESH_REUSE_GRACE
-        assert config.min_password_length == EXPECTED_DEFAULT_MIN_PASSWORD_LENGTH
-        assert config.mfa_required is False
+        assert config.min_password_length == EXPECTED_MIN_PASSWORD_LENGTH_FLOOR
 
     def test_auth_config_limits_equal_documented_values(self):
         assert MIN_SECRET_LENGTH == EXPECTED_MIN_SECRET_LENGTH
-        assert DEFAULT_MIN_PASSWORD_LENGTH == EXPECTED_DEFAULT_MIN_PASSWORD_LENGTH
         assert MIN_PASSWORD_LENGTH_FLOOR == EXPECTED_MIN_PASSWORD_LENGTH_FLOOR
         assert MAX_PASSWORD_LENGTH == EXPECTED_MAX_PASSWORD_LENGTH
 
@@ -273,8 +269,8 @@ class TestLifetimeFields:
 
 
 class TestMinPasswordLengthField:
-    def test_min_password_length_floor_with_mfa_accepted(self):
-        config = make_config(min_password_length=MIN_PASSWORD_LENGTH_FLOOR, mfa_required=True)
+    def test_min_password_length_floor_accepted(self):
+        config = make_config(min_password_length=MIN_PASSWORD_LENGTH_FLOOR)
 
         assert config.min_password_length == MIN_PASSWORD_LENGTH_FLOOR
 
@@ -282,15 +278,7 @@ class TestMinPasswordLengthField:
         message = f"min_password_length must be at least {MIN_PASSWORD_LENGTH_FLOOR}."
 
         with pytest.raises(ValueError, match=exact_message(message)):
-            make_config(min_password_length=MIN_PASSWORD_LENGTH_FLOOR - 1, mfa_required=True)
-
-    def test_min_password_length_below_default_without_mfa_raises_value_error(self):
-        message = (
-            f"min_password_length below {DEFAULT_MIN_PASSWORD_LENGTH} requires mfa_required=True."
-        )
-
-        with pytest.raises(ValueError, match=exact_message(message)):
-            make_config(min_password_length=DEFAULT_MIN_PASSWORD_LENGTH - 1)
+            make_config(min_password_length=MIN_PASSWORD_LENGTH_FLOOR - 1)
 
     def test_min_password_length_maximum_accepted(self):
         config = make_config(min_password_length=MAX_PASSWORD_LENGTH)
