@@ -19,7 +19,7 @@ from sessionwarden.errors import (
 )
 from sessionwarden.passwords import Argon2Hasher, normalize_password
 from sessionwarden.service import AuthService
-from sessionwarden.tokens import TokenCodec, TokenPair
+from sessionwarden.tokens import TokenPair
 
 __all__ = [
     "MAX_PASSWORD_LENGTH",
@@ -34,7 +34,6 @@ __all__ = [
     "InvalidToken",
     "SessionNotFound",
     "SessionRevocationReason",
-    "TokenCodec",
     "TokenPair",
     "UserNotFound",
     "fingerprint_email",
