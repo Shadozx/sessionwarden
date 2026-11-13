@@ -1837,6 +1837,64 @@ class TestRevokeOtherSessions:
         ]
 
 
+class TestRevokeAllSessions:
+    @pytest.mark.parametrize(
+        "session_count",
+        [pytest.param(0, id="none_revoked"), pytest.param(2, id="some_revoked")],
+    )
+    async def test_revoke_all_sessions_revokes_every_active_session(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        session_count: int,
+    ):
+        sessions = [
+            await add_active_session(session_store, user_key=USER_KEY) for _ in range(session_count)
+        ]
+        revocations_at_commit: list[list[datetime | None]] = []
+        unit_of_work.on_commit = lambda: revocations_at_commit.append(
+            [user_session.revoked_at for user_session in sessions]
+        )
+
+        with capture_logs() as logs:
+            revoked_count = await service.revoke_all_sessions(USER_KEY)
+
+        assert revoked_count == session_count
+        assert revocations_at_commit == [[NOW] * session_count]
+        for user_session in sessions:
+            assert user_session.revoked_reason == SessionRevocationReason.REVOKED_BY_USER
+        assert logs == [
+            {
+                "event": "user_sessions_revoked_all",
+                "user_id": USER_KEY,
+                "revoked_count": session_count,
+                "log_level": "info",
+            }
+        ]
+
+    async def test_revoke_all_sessions_keeps_unavailable_and_other_users_sessions(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+    ):
+        unavailable_sessions = []
+        for make_state in (revoke, expire, expire_now):
+            user_session = await add_active_session(session_store, user_key=USER_KEY)
+            make_state(user_session)
+            unavailable_sessions.append(user_session)
+        other_users_session = await add_active_session(session_store, user_key=OTHER_USER_KEY)
+        originals = [
+            dataclasses.replace(user_session)
+            for user_session in [*unavailable_sessions, other_users_session]
+        ]
+
+        revoked_count = await service.revoke_all_sessions(USER_KEY)
+
+        assert revoked_count == 0
+        assert [*unavailable_sessions, other_users_session] == originals
+
+
 def access_token_for(user_session: FakeUserSession, *, user_id: str = str(USER_KEY)) -> str:
     return CODEC.create_access_token(user_id=user_id, session_id=user_session.id, now=NOW)
 

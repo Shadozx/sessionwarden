@@ -188,6 +188,8 @@ items = [to_response(s, is_current=s.id == context.user_session.id) for s in pag
 
 await auth.revoke_session(user.id, session_id)
 await auth.revoke_other_sessions(user.id, current_session_id=context.user_session.id)
+# Every session, the current one included: "sign out everywhere", or a blocked account
+await auth.revoke_all_sessions(user.id)
 ```
 
 A password change revokes every session of the user, the current one included.

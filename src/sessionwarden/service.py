@@ -433,6 +433,22 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return revoked_count
 
+    async def revoke_all_sessions(self, user_key: KeyT) -> int:
+        """Revoke every active session of the user, the current one included; returns how many.
+
+        For "sign out everywhere", and for an application that blocks an account: refresh stops
+        working at once and resolve_access_token rejects the access tokens already issued.
+        """
+
+        revoked_count = await self._session_store.revoke_active(
+            user_key, now=self._now(), reason=SessionRevocationReason.REVOKED_BY_USER
+        )
+        await self._unit_of_work.commit()
+
+        logger.info("user_sessions_revoked_all", user_id=user_key, revoked_count=revoked_count)
+
+        return revoked_count
+
     async def hash_new_password(self, password: str) -> str:
         """Hash a password being set, once it fits the length limits; for registration.
 
