@@ -35,6 +35,10 @@ ARGON2_TYPE = Type.ID
 
 # Long enough for passphrases and generated passwords
 MAX_PASSWORD_LENGTH = 128
+# NFC shrinks a string at most fourfold (a canonical decomposition is at most four code points),
+# so a string longer than this cannot fit MAX_PASSWORD_LENGTH once normalized. It is measured
+# as it is: normalizing megabytes would hold up the event loop.
+MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION = 4096
 
 # Random for each hasher, so no known password matches the dummy hash
 DUMMY_PASSWORD_BYTES = 32
@@ -52,7 +56,13 @@ def password_length(password: str) -> int:
     A password being set must fit between AuthConfig.min_password_length and
     MAX_PASSWORD_LENGTH. A password being checked meets only the maximum: the minimum may rise
     later and must not lock out users whose passwords were set before.
+
+    A string past MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION is too long either way, and its own
+    length is returned without normalizing it.
     """
+
+    if len(password) > MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION:
+        return len(password)
 
     return len(normalize_password(password))
 

@@ -22,6 +22,7 @@ from sessionwarden.passwords import (
     ARGON2_TIME_COST,
     ARGON2_TYPE,
     MAX_PASSWORD_LENGTH,
+    MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION,
     Argon2Hasher,
     normalize_password,
     password_length,
@@ -59,6 +60,8 @@ ORIGINAL_PASSWORD_HASH = (
 # "é" as one code point and as "e" followed by a combining acute accent
 COMPOSED_PASSWORD = "passéword"
 DECOMPOSED_PASSWORD = "passéword"
+# Two code points that NFC composes into one
+DECOMPOSED_ACCENTED_E = "e\u0301"
 
 
 class BlockingPasswordBackend:
@@ -151,6 +154,29 @@ class TestPasswordLength:
         assert len(DECOMPOSED_PASSWORD) > len(COMPOSED_PASSWORD)
 
         assert password_length(DECOMPOSED_PASSWORD) == len(COMPOSED_PASSWORD)
+
+    def test_password_length_decomposed_at_normalization_limit_returns_composed_length(self):
+        repeat_count = MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION // len(DECOMPOSED_ACCENTED_E)
+        password = DECOMPOSED_ACCENTED_E * repeat_count
+        assert len(password) == MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION
+
+        assert password_length(password) == repeat_count
+
+    def test_password_length_past_normalization_limit_returns_length_without_normalizing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        password = "p" * (MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION + 1)
+
+        def fail_normalization(password: str) -> str:
+            raise AssertionError("normalized a password that is too long either way")
+
+        monkeypatch.setattr(passwords, "normalize_password", fail_normalization)
+
+        assert password_length(password) == len(password)
+
+    def test_password_length_normalization_limit_keeps_room_for_fourfold_shrink(self):
+        # A string at the limit still shrinks to more than the maximum at worst
+        assert MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION / 4 > MAX_PASSWORD_LENGTH
 
 
 class TestArgon2Hasher:
