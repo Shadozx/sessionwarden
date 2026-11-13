@@ -18,6 +18,9 @@ from sessionwarden.config import AuthConfig
 from sessionwarden.errors import InvalidToken
 
 REFRESH_TOKEN_PART_COUNT = 3
+# A token this library issues is 145 characters; anything far longer is not one of its tokens
+# and is rejected before it is split or hashed
+MAX_REFRESH_TOKEN_LENGTH = 256
 
 
 @dataclass(frozen=True)
@@ -39,15 +42,24 @@ def hash_refresh_secret(secret: str) -> str:
 
 
 def parse_refresh_token(token: str) -> ParsedRefreshToken | None:
+    if len(token) > MAX_REFRESH_TOKEN_LENGTH:
+        return None
+
     parts = token.split(".")
     if len(parts) != REFRESH_TOKEN_PART_COUNT or not all(parts):
         return None
 
     session_id, secret, signature = parts
     try:
-        return ParsedRefreshToken(UUID(session_id), secret, signature)
+        parsed_session_id = UUID(session_id)
     except ValueError:
         return None
+    # UUID() also reads braces, a urn: prefix, upper case and missing hyphens; only the form
+    # the library writes is accepted, so a token has a single spelling
+    if str(parsed_session_id) != session_id:
+        return None
+
+    return ParsedRefreshToken(parsed_session_id, secret, signature)
 
 
 class TokenCodec:

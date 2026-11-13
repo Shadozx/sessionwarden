@@ -11,6 +11,7 @@ import pytest
 from sessionwarden.config import AuthConfig
 from sessionwarden.errors import InvalidToken
 from sessionwarden.tokens import (
+    MAX_REFRESH_TOKEN_LENGTH,
     ParsedRefreshToken,
     TokenCodec,
     hash_refresh_secret,
@@ -59,6 +60,10 @@ MALFORMED_REFRESH_TOKENS = [
     pytest.param(f"{uuid4()}..signature", id="empty_secret"),
     pytest.param(f"{uuid4()}.secret.", id="empty_signature"),
     pytest.param(".secret.signature", id="empty_uuid"),
+    pytest.param(f"{str(uuid4()).upper()}.secret.signature", id="uppercase_uuid"),
+    pytest.param(f"{{{uuid4()}}}.secret.signature", id="braced_uuid"),
+    pytest.param(f"urn:uuid:{uuid4()}.secret.signature", id="urn_uuid"),
+    pytest.param(f"{uuid4().hex}.secret.signature", id="uuid_without_hyphens"),
 ]
 
 JWT_SEGMENT_COUNT = 3
@@ -168,9 +173,31 @@ class TestHashRefreshSecret:
         assert hash_refresh_secret(ORIGINAL_REFRESH_SECRET) == ORIGINAL_REFRESH_SECRET_HASH
 
 
+def refresh_token_of_length(session_id: UUID, length: int) -> str:
+    """A well-formed refresh token of the given length; its signature is not valid."""
+
+    prefix = f"{session_id}."
+    suffix = ".signature"
+
+    return prefix + "s" * (length - len(prefix) - len(suffix)) + suffix
+
+
 class TestParseRefreshToken:
     @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
     def test_parse_refresh_token_malformed_token_returns_none(self, token: str):
+        assert parse_refresh_token(token) is None
+
+    def test_parse_refresh_token_longest_allowed_token_returns_its_parts(self, session_id: UUID):
+        token = refresh_token_of_length(session_id, MAX_REFRESH_TOKEN_LENGTH)
+
+        parsed_token = parse_refresh_token(token)
+
+        assert parsed_token is not None
+        assert parsed_token.session_id == session_id
+
+    def test_parse_refresh_token_longer_than_allowed_returns_none(self, session_id: UUID):
+        token = refresh_token_of_length(session_id, MAX_REFRESH_TOKEN_LENGTH + 1)
+
         assert parse_refresh_token(token) is None
 
     def test_parse_refresh_token_access_token_returns_none(
