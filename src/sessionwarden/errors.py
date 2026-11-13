@@ -13,6 +13,22 @@ class CurrentPasswordIncorrect(AuthError):
     """Wrong current password on a password change."""
 
 
+class PasswordTooShort(AuthError):
+    """A new password is shorter than AuthConfig.min_password_length."""
+
+    def __init__(self, min_length: int):
+        self.min_length = min_length
+        super().__init__(f"Password must be at least {min_length} characters")
+
+
+class PasswordTooLong(AuthError):
+    """A new password is longer than MAX_PASSWORD_LENGTH."""
+
+    def __init__(self, max_length: int):
+        self.max_length = max_length
+        super().__init__(f"Password must be at most {max_length} characters")
+
+
 class InvalidToken(AuthError):
     """A refresh or access token is rejected; the reason is logged, never exposed."""
 

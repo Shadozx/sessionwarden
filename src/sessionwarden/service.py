@@ -18,6 +18,7 @@ from sessionwarden.errors import (
     InvalidCredentials,
     InvalidToken,
 )
+from sessionwarden.passwords import MAX_PASSWORD_LENGTH, password_length
 from sessionwarden.protocols import (
     USER_AGENT_MAX_LENGTH,
     KeyT,
@@ -87,6 +88,16 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
     async def authenticate(self, email: str, password: str, *, user_agent: str | None) -> TokenPair:
         email = normalize_email(email)
+        # No password this long can have been set, so it fails without reaching the database or
+        # Argon2; the answer does not depend on the email
+        if password_length(password) > MAX_PASSWORD_LENGTH:
+            logger.warning(
+                "user_authenticate_rejected_password_too_long",
+                email_fingerprint=self._email_fingerprint(email),
+            )
+
+            raise InvalidCredentials
+
         existing_user = await self._user_store.get_by_email(email)
         # Kept apart from existing_user: the locked re-read below overwrites that object in
         # place, hash and version alike.
@@ -110,11 +121,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             log_fields = (
                 {"user_id": self._user_store.key_of(existing_user)}
                 if existing_user is not None
-                else {
-                    "email_fingerprint": fingerprint_email(
-                        email, key=self._config.email_fingerprint_key
-                    )
-                }
+                else {"email_fingerprint": self._email_fingerprint(email)}
             )
             logger.warning("user_authenticate_failed", **log_fields)
 
@@ -323,6 +330,9 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         )
 
         return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
+
+    def _email_fingerprint(self, email: str) -> str:
+        return fingerprint_email(email, key=self._config.email_fingerprint_key)
 
     def _now(self) -> datetime:
         now = self._clock()

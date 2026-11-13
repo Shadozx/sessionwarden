@@ -16,6 +16,7 @@ from sessionwarden.errors import (
     InvalidCredentials,
     InvalidToken,
 )
+from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION
 from sessionwarden.service import AuthService
@@ -272,6 +273,40 @@ class TestAuthenticate:
                 "log_level": "info",
             }
         ]
+
+    async def test_authenticate_password_of_max_length_verifies_password(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+    ):
+        longest_password = "p" * MAX_PASSWORD_LENGTH
+
+        await service.authenticate(EMAIL, longest_password, user_agent=None)
+
+        assert password_hasher.verify_calls == [(longest_password, STORED_HASH)]
+
+    async def test_authenticate_password_longer_than_max_raises_invalid_credentials(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidCredentials):
+                await service.authenticate(EMAIL, "p" * (MAX_PASSWORD_LENGTH + 1), user_agent=None)
+
+        assert logs == [
+            {
+                "event": "user_authenticate_rejected_password_too_long",
+                "email_fingerprint": fingerprint_email(EMAIL, key=CONFIG.email_fingerprint_key),
+                "log_level": "warning",
+            }
+        ]
+        assert password_hasher.verify_calls == []
+        assert password_hasher.verify_dummy_calls == []
+        assert session_store.sessions == {}
+        assert unit_of_work.commits == 0
 
     async def test_authenticate_mixed_case_email_finds_user(
         self,

@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from sessionwarden.passwords import MAX_PASSWORD_LENGTH
+
 FORBIDDEN_SECRETS = frozenset({"", "changeme", "secret"})
 MIN_SECRET_LENGTH = 32
 
@@ -19,7 +21,6 @@ MIN_SECRET_KEY_BYTES_BY_ALGORITHM = {"HS256": 32, "HS384": 48, "HS512": 64}
 # Both the default and the lowest allowed minimum: the library has no second factor, and a
 # password alone needs at least 15 characters (NIST SP 800-63B rev. 4)
 MIN_PASSWORD_LENGTH_FLOOR = 15
-MAX_PASSWORD_LENGTH = 128
 
 LIFETIME_FIELD_NAMES = ("access_token_ttl", "session_idle_ttl", "session_max_ttl")
 

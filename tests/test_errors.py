@@ -7,11 +7,15 @@ from sessionwarden.errors import (
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordTooLong,
+    PasswordTooShort,
     SessionNotFound,
     UserNotFound,
 )
 
 PENDING_COUNT = 20
+MIN_LENGTH = 15
+MAX_LENGTH = 128
 
 
 class TestAuthError:
@@ -20,6 +24,8 @@ class TestAuthError:
         [
             pytest.param(InvalidCredentials, id="invalid_credentials"),
             pytest.param(CurrentPasswordIncorrect, id="current_password_incorrect"),
+            pytest.param(PasswordTooShort, id="password_too_short"),
+            pytest.param(PasswordTooLong, id="password_too_long"),
             pytest.param(InvalidToken, id="invalid_token"),
             pytest.param(AuthServiceBusy, id="auth_service_busy"),
             pytest.param(EmailAlreadyRegistered, id="email_already_registered"),
@@ -36,3 +42,17 @@ class TestAuthServiceBusy:
         error = AuthServiceBusy(PENDING_COUNT)
 
         assert error.pending_count == PENDING_COUNT
+
+
+class TestPasswordTooShort:
+    def test_init_min_length_sets_min_length(self):
+        error = PasswordTooShort(MIN_LENGTH)
+
+        assert error.min_length == MIN_LENGTH
+
+
+class TestPasswordTooLong:
+    def test_init_max_length_sets_max_length(self):
+        error = PasswordTooLong(MAX_LENGTH)
+
+        assert error.max_length == MAX_LENGTH

@@ -7,11 +7,11 @@ import pytest
 
 from sessionwarden.config import (
     FORBIDDEN_SECRETS,
-    MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH_FLOOR,
     MIN_SECRET_LENGTH,
     AuthConfig,
 )
+from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 
 SECRET_KEY = "test-secret-key-that-is-long-enough-for-config"
 REFRESH_HMAC_KEY = "test-refresh-hmac-key-that-is-long-enough-for-config"
@@ -61,7 +61,6 @@ DEFAULT_SESSION_MAX_TTL = timedelta(days=90)
 DEFAULT_REFRESH_REUSE_GRACE = timedelta(seconds=30)
 EXPECTED_MIN_SECRET_LENGTH = 32
 EXPECTED_MIN_PASSWORD_LENGTH_FLOOR = 15
-EXPECTED_MAX_PASSWORD_LENGTH = 128
 
 
 def make_config(**overrides: object) -> AuthConfig:
@@ -86,7 +85,6 @@ class TestAuthConfig:
     def test_auth_config_limits_equal_documented_values(self):
         assert MIN_SECRET_LENGTH == EXPECTED_MIN_SECRET_LENGTH
         assert MIN_PASSWORD_LENGTH_FLOOR == EXPECTED_MIN_PASSWORD_LENGTH_FLOOR
-        assert MAX_PASSWORD_LENGTH == EXPECTED_MAX_PASSWORD_LENGTH
 
     def test_auth_config_positional_arguments_raises_type_error(self):
         with pytest.raises(TypeError):

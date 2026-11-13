@@ -21,8 +21,10 @@ from sessionwarden.passwords import (
     ARGON2_SALT_LENGTH_BYTES,
     ARGON2_TIME_COST,
     ARGON2_TYPE,
+    MAX_PASSWORD_LENGTH,
     Argon2Hasher,
     normalize_password,
+    password_length,
 )
 
 TEST_PASSWORD = "test-password"
@@ -31,6 +33,7 @@ WRONG_PASSWORD = "wrong-password"
 INVALID_PASSWORD_HASH = "invalid-hash"
 WORKER_TIMEOUT_SECONDS = 5
 
+EXPECTED_MAX_PASSWORD_LENGTH = 128
 EXPECTED_ARGON2_TIME_COST = 3
 EXPECTED_ARGON2_MEMORY_COST_KIB = 65536
 EXPECTED_ARGON2_PARALLELISM = 4
@@ -135,6 +138,19 @@ class TestNormalizePassword:
 
     def test_normalize_password_returns_nfc_form(self):
         assert unicodedata.is_normalized("NFC", normalize_password(DECOMPOSED_PASSWORD))
+
+
+class TestPasswordLength:
+    def test_password_length_limit_equals_documented_value(self):
+        assert MAX_PASSWORD_LENGTH == EXPECTED_MAX_PASSWORD_LENGTH
+
+    def test_password_length_composed_password_returns_character_count(self):
+        assert password_length(COMPOSED_PASSWORD) == len(COMPOSED_PASSWORD)
+
+    def test_password_length_decomposed_password_returns_composed_length(self):
+        assert len(DECOMPOSED_PASSWORD) > len(COMPOSED_PASSWORD)
+
+        assert password_length(DECOMPOSED_PASSWORD) == len(COMPOSED_PASSWORD)
 
 
 class TestArgon2Hasher:

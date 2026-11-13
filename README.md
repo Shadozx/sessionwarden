@@ -167,6 +167,8 @@ its own, in one exception handler, so endpoints need no `try`/`except`:
 |---|---|
 | `InvalidCredentials` | login with an unknown email or a wrong password |
 | `CurrentPasswordIncorrect` | password change with a wrong current password |
+| `PasswordTooShort` | a new password is shorter than `min_password_length`; carries `min_length` |
+| `PasswordTooLong` | a new password is longer than `MAX_PASSWORD_LENGTH`; carries `max_length` |
 | `InvalidToken` | any rejected refresh or access token; the reason goes to the log only |
 | `UserNotFound` | the user behind a valid request no longer exists |
 | `SessionNotFound` | revoking a session that does not exist, belongs to another user or is no longer active |

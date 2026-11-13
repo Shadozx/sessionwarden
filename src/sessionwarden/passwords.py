@@ -33,6 +33,9 @@ ARGON2_HASH_LENGTH_BYTES = 32
 ARGON2_SALT_LENGTH_BYTES = 16
 ARGON2_TYPE = Type.ID
 
+# Long enough for passphrases and generated passwords
+MAX_PASSWORD_LENGTH = 128
+
 # Random for each hasher, so no known password matches the dummy hash
 DUMMY_PASSWORD_BYTES = 32
 
@@ -41,6 +44,17 @@ def normalize_password(password: str) -> str:
     """Canonical Unicode form of a password, used both to hash it and to verify it."""
 
     return unicodedata.normalize("NFC", password)
+
+
+def password_length(password: str) -> int:
+    """Length of the form that gets hashed, which is what the length limits apply to.
+
+    A password being set must fit between AuthConfig.min_password_length and
+    MAX_PASSWORD_LENGTH. A password being checked meets only the maximum: the minimum may rise
+    later and must not lock out users whose passwords were set before.
+    """
+
+    return len(normalize_password(password))
 
 
 class Argon2Hasher:
