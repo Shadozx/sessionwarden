@@ -88,6 +88,10 @@ class AuthConfig:
                 raise ValueError(f"{name} must be positive.")
         if self.refresh_reuse_grace < timedelta(0):
             raise ValueError("refresh_reuse_grace must not be negative.")
+        # Within the window an old token passes without reuse detection, so a long window turns
+        # detection off; it only covers a retry of a refresh whose answer was lost
+        if self.refresh_reuse_grace > self.access_token_ttl:
+            raise ValueError("refresh_reuse_grace must not exceed access_token_ttl.")
         if self.session_idle_ttl > self.session_max_ttl:
             raise ValueError("session_idle_ttl must not exceed session_max_ttl.")
 

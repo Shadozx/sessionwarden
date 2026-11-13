@@ -250,6 +250,17 @@ class TestLifetimeFields:
         with pytest.raises(ValueError, match=exact_message(message)):
             make_config(refresh_reuse_grace=negative_grace)
 
+    def test_refresh_reuse_grace_equal_to_access_token_ttl_accepted(self):
+        config = make_config(refresh_reuse_grace=DEFAULT_ACCESS_TOKEN_TTL)
+
+        assert config.refresh_reuse_grace == config.access_token_ttl == DEFAULT_ACCESS_TOKEN_TTL
+
+    def test_refresh_reuse_grace_greater_than_access_token_ttl_raises_value_error(self):
+        message = "refresh_reuse_grace must not exceed access_token_ttl."
+
+        with pytest.raises(ValueError, match=exact_message(message)):
+            make_config(refresh_reuse_grace=DEFAULT_ACCESS_TOKEN_TTL + timedelta(seconds=1))
+
     def test_session_idle_ttl_equal_to_session_max_ttl_accepted(self):
         session_ttl = timedelta(days=60)
 
