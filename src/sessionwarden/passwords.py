@@ -5,7 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Lock
-from typing import Protocol, TypeVar
+from typing import TypeVar
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
@@ -22,6 +22,12 @@ ARGON2_TIME_COST = 3
 ARGON2_MEMORY_COST_KIB = 65536
 ARGON2_PARALLELISM = 4
 
+# The lowest cost an application may set: the OWASP minimum for Argon2id (19 MiB, two passes,
+# one lane). There is no way below it: a test that needs speed should not run Argon2 at all.
+ARGON2_MIN_TIME_COST = 2
+ARGON2_MIN_MEMORY_COST_KIB = 19456
+ARGON2_MIN_PARALLELISM = 1
+
 # Part of the hash format rather than a cost setting, so not configurable
 ARGON2_HASH_LENGTH_BYTES = 32
 ARGON2_SALT_LENGTH_BYTES = 16
@@ -35,14 +41,6 @@ def normalize_password(password: str) -> str:
     """Canonical Unicode form of a password, used both to hash it and to verify it."""
 
     return unicodedata.normalize("NFC", password)
-
-
-class PasswordBackend(Protocol):
-    def hash(self, password: str) -> str: ...
-
-    def verify(self, hash: str, password: str) -> bool: ...
-
-    def check_needs_rehash(self, hash: str) -> bool: ...
 
 
 class Argon2Hasher:
@@ -62,24 +60,25 @@ class Argon2Hasher:
         time_cost: int = ARGON2_TIME_COST,
         memory_cost_kib: int = ARGON2_MEMORY_COST_KIB,
         parallelism: int = ARGON2_PARALLELISM,
-        backend: PasswordBackend | None = None,
     ):
         if concurrency <= 0:
             raise ValueError("concurrency must be greater than zero")
         if max_queue < 0:
             raise ValueError("max_queue must not be negative")
+        if time_cost < ARGON2_MIN_TIME_COST:
+            raise ValueError(f"time_cost must be at least {ARGON2_MIN_TIME_COST}")
+        if memory_cost_kib < ARGON2_MIN_MEMORY_COST_KIB:
+            raise ValueError(f"memory_cost_kib must be at least {ARGON2_MIN_MEMORY_COST_KIB}")
+        if parallelism < ARGON2_MIN_PARALLELISM:
+            raise ValueError(f"parallelism must be at least {ARGON2_MIN_PARALLELISM}")
 
-        self._backend: PasswordBackend = (
-            backend
-            if backend is not None
-            else PasswordHasher(
-                time_cost=time_cost,
-                memory_cost=memory_cost_kib,
-                parallelism=parallelism,
-                hash_len=ARGON2_HASH_LENGTH_BYTES,
-                salt_len=ARGON2_SALT_LENGTH_BYTES,
-                type=ARGON2_TYPE,
-            )
+        self._backend = PasswordHasher(
+            time_cost=time_cost,
+            memory_cost=memory_cost_kib,
+            parallelism=parallelism,
+            hash_len=ARGON2_HASH_LENGTH_BYTES,
+            salt_len=ARGON2_SALT_LENGTH_BYTES,
+            type=ARGON2_TYPE,
         )
         # Computed from this backend rather than hardcoded: a fixed hash would keep the parameters
         # it was made with, and a failed login for an unknown email would stop costing the same.

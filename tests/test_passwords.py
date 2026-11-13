@@ -9,10 +9,14 @@ from argon2 import Parameters, PasswordHasher, extract_parameters, profiles
 from argon2.low_level import ARGON2_VERSION
 from pytest_mock import MockerFixture
 
+from sessionwarden import passwords
 from sessionwarden.errors import AuthServiceBusy
 from sessionwarden.passwords import (
     ARGON2_HASH_LENGTH_BYTES,
     ARGON2_MEMORY_COST_KIB,
+    ARGON2_MIN_MEMORY_COST_KIB,
+    ARGON2_MIN_PARALLELISM,
+    ARGON2_MIN_TIME_COST,
     ARGON2_PARALLELISM,
     ARGON2_SALT_LENGTH_BYTES,
     ARGON2_TIME_COST,
@@ -30,6 +34,9 @@ WORKER_TIMEOUT_SECONDS = 5
 EXPECTED_ARGON2_TIME_COST = 3
 EXPECTED_ARGON2_MEMORY_COST_KIB = 65536
 EXPECTED_ARGON2_PARALLELISM = 4
+EXPECTED_ARGON2_MIN_TIME_COST = 2
+EXPECTED_ARGON2_MIN_MEMORY_COST_KIB = 19456
+EXPECTED_ARGON2_MIN_PARALLELISM = 1
 CUSTOM_TIME_COST = EXPECTED_ARGON2_TIME_COST + 1
 
 OUTDATED_PARAMETERS = profiles.CHEAPEST
@@ -86,19 +93,24 @@ class BlockingPasswordBackend:
 
 
 @pytest.fixture
-def hasher_factory():
+def hasher_factory(monkeypatch: pytest.MonkeyPatch):
     hashers = []
 
     def factory(*, concurrency=1, max_queue=0, backend=None, **cost_parameters):
-        if isinstance(backend, BlockingPasswordBackend):
-            # The constructor hashes a dummy password at once, and a blocking backend would
-            # hang there
-            with patch.object(backend, "hash", return_value=TEST_PASSWORD_HASH):
-                hasher = Argon2Hasher(concurrency=concurrency, max_queue=max_queue, backend=backend)
-        else:
-            hasher = Argon2Hasher(
-                concurrency=concurrency, max_queue=max_queue, backend=backend, **cost_parameters
-            )
+        with monkeypatch.context() as patched:
+            if backend is not None:
+                # The hasher builds its argon2 backend itself, so the test swaps the class it
+                # builds it from
+                patched.setattr(passwords, "PasswordHasher", lambda **_: backend)
+            if isinstance(backend, BlockingPasswordBackend):
+                # The constructor hashes a dummy password at once, and a blocking backend would
+                # hang there
+                with patch.object(backend, "hash", return_value=TEST_PASSWORD_HASH):
+                    hasher = Argon2Hasher(concurrency=concurrency, max_queue=max_queue)
+            else:
+                hasher = Argon2Hasher(
+                    concurrency=concurrency, max_queue=max_queue, **cost_parameters
+                )
         hashers.append((hasher, backend))
         return hasher
 
@@ -143,6 +155,38 @@ class TestArgon2Hasher:
             assert ARGON2_TIME_COST == EXPECTED_ARGON2_TIME_COST
             assert ARGON2_MEMORY_COST_KIB == EXPECTED_ARGON2_MEMORY_COST_KIB
             assert ARGON2_PARALLELISM == EXPECTED_ARGON2_PARALLELISM
+
+        def test_init_cost_floors_equal_owasp_minimum(self):
+            assert ARGON2_MIN_TIME_COST == EXPECTED_ARGON2_MIN_TIME_COST
+            assert ARGON2_MIN_MEMORY_COST_KIB == EXPECTED_ARGON2_MIN_MEMORY_COST_KIB
+            assert ARGON2_MIN_PARALLELISM == EXPECTED_ARGON2_MIN_PARALLELISM
+
+        @pytest.mark.parametrize(
+            ("parameter_name", "floor"),
+            [
+                pytest.param("time_cost", ARGON2_MIN_TIME_COST, id="time_cost"),
+                pytest.param("memory_cost_kib", ARGON2_MIN_MEMORY_COST_KIB, id="memory_cost"),
+                pytest.param("parallelism", ARGON2_MIN_PARALLELISM, id="parallelism"),
+            ],
+        )
+        def test_init_cost_below_floor_raises_value_error(self, parameter_name: str, floor: int):
+            message = f"{parameter_name} must be at least {floor}"
+
+            with pytest.raises(ValueError, match=f"^{message}$"):
+                Argon2Hasher(concurrency=1, max_queue=0, **{parameter_name: floor - 1})
+
+        async def test_init_cost_at_floors_returns_hash_with_floor_parameters(self, hasher_factory):
+            hasher = hasher_factory(
+                time_cost=ARGON2_MIN_TIME_COST,
+                memory_cost_kib=ARGON2_MIN_MEMORY_COST_KIB,
+                parallelism=ARGON2_MIN_PARALLELISM,
+            )
+
+            parameters = extract_parameters(await hasher.hash(TEST_PASSWORD))
+
+            assert parameters.time_cost == ARGON2_MIN_TIME_COST
+            assert parameters.memory_cost == ARGON2_MIN_MEMORY_COST_KIB
+            assert parameters.parallelism == ARGON2_MIN_PARALLELISM
 
         def test_init_two_hashers_hash_different_dummy_passwords(
             self, hasher_factory, mocker: MockerFixture
