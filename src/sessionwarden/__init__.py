@@ -25,7 +25,7 @@ from sessionwarden.passwords import (
     normalize_password,
     password_length,
 )
-from sessionwarden.service import AuthService
+from sessionwarden.service import AuthService, SessionPage
 from sessionwarden.tokens import TokenPair
 
 __all__ = [
@@ -42,6 +42,7 @@ __all__ = [
     "PasswordTooLong",
     "PasswordTooShort",
     "SessionNotFound",
+    "SessionPage",
     "SessionRevocationReason",
     "TokenPair",
     "UserNotFound",

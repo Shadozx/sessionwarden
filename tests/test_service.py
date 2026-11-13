@@ -18,12 +18,13 @@ from sessionwarden.errors import (
     InvalidToken,
     PasswordTooLong,
     PasswordTooShort,
+    SessionNotFound,
     UserNotFound,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION
-from sessionwarden.service import AuthService
+from sessionwarden.service import AuthService, SessionPage
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 from tests.fakes import (
     FakeClock,
@@ -1190,7 +1191,9 @@ PASSWORD_CHANGE_COMMIT_COUNT = 2
 REJECTED_PASSWORD_CHANGE_COMMIT_COUNT = 1
 
 
-async def add_active_session(session_store: FakeSessionStore, *, user_key: int) -> FakeUserSession:
+async def add_active_session(
+    session_store: FakeSessionStore, *, user_key: int, last_used_at: datetime = NOW - ONE_DAY
+) -> FakeUserSession:
     return await session_store.create(
         session_id=uuid4(),
         user_key=user_key,
@@ -1198,7 +1201,7 @@ async def add_active_session(session_store: FakeSessionStore, *, user_key: int) 
         refresh_generation=INITIAL_REFRESH_GENERATION,
         refresh_token_hash=hash_refresh_secret(REFRESH_SECRET),
         created_at=NOW - ONE_DAY,
-        last_used_at=NOW - ONE_DAY,
+        last_used_at=last_used_at,
         expires_at=NOW + ONE_DAY,
     )
 
@@ -1556,3 +1559,276 @@ class TestChangePassword:
         ]
         assert password_hasher.verify_calls == []
         assert unit_of_work.commits == 0
+
+
+def revoke(user_session: FakeUserSession) -> None:
+    user_session.revoked_at = NOW - ONE_SECOND
+    user_session.revoked_reason = SessionRevocationReason.LOGOUT
+
+
+def expire(user_session: FakeUserSession) -> None:
+    user_session.expires_at = NOW - ONE_SECOND
+
+
+def expire_now(user_session: FakeUserSession) -> None:
+    user_session.expires_at = NOW
+
+
+def keep_active(user_session: FakeUserSession) -> None:
+    pass
+
+
+SESSION_PAGE_LIMIT = 2
+
+
+async def add_sessions_by_recency(
+    session_store: FakeSessionStore, count: int
+) -> list[FakeUserSession]:
+    """Active sessions of the user, most recently used first."""
+
+    return [
+        await add_active_session(
+            session_store, user_key=USER_KEY, last_used_at=NOW - (index + 1) * ONE_SECOND
+        )
+        for index in range(count)
+    ]
+
+
+UNAVAILABLE_STATES = [
+    pytest.param(revoke, id="revoked"),
+    pytest.param(expire, id="expired"),
+    pytest.param(expire_now, id="expiring_now"),
+]
+
+
+class TestGetUserSessions:
+    async def test_get_user_sessions_returns_active_own_sessions_most_recent_first(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        older = await add_active_session(
+            session_store, user_key=USER_KEY, last_used_at=NOW - ONE_DAY
+        )
+        newer = await add_active_session(
+            session_store, user_key=USER_KEY, last_used_at=NOW - ONE_SECOND
+        )
+        for make_state in (revoke, expire, expire_now):
+            make_state(await add_active_session(session_store, user_key=USER_KEY))
+        await add_active_session(session_store, user_key=OTHER_USER_KEY)
+        limit = SESSION_PAGE_LIMIT
+
+        page = await service.get_user_sessions(USER_KEY, limit=limit, offset=0)
+
+        assert page == SessionPage(items=[newer, older], limit=limit, offset=0, has_more=False)
+        assert unit_of_work.commits == 0
+
+    async def test_get_user_sessions_extra_row_returns_has_more(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+    ):
+        sessions = await add_sessions_by_recency(session_store, SESSION_PAGE_LIMIT + 1)
+
+        page = await service.get_user_sessions(USER_KEY, limit=SESSION_PAGE_LIMIT, offset=0)
+
+        assert page.items == sessions[:SESSION_PAGE_LIMIT]
+        assert page.has_more is True
+
+    @pytest.mark.parametrize(
+        ("offset", "expected_count"),
+        [
+            pytest.param(SESSION_PAGE_LIMIT, SESSION_PAGE_LIMIT, id="full"),
+            pytest.param(SESSION_PAGE_LIMIT + 1, SESSION_PAGE_LIMIT - 1, id="short"),
+            pytest.param(2 * SESSION_PAGE_LIMIT, 0, id="empty"),
+        ],
+    )
+    async def test_get_user_sessions_last_page_returns_no_more(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        offset: int,
+        expected_count: int,
+    ):
+        sessions = await add_sessions_by_recency(session_store, 2 * SESSION_PAGE_LIMIT)
+
+        page = await service.get_user_sessions(USER_KEY, limit=SESSION_PAGE_LIMIT, offset=offset)
+
+        assert page.items == sessions[offset : offset + expected_count]
+        assert page.limit == SESSION_PAGE_LIMIT
+        assert page.offset == offset
+        assert page.has_more is False
+
+    @pytest.mark.parametrize(
+        ("limit", "offset", "message"),
+        [
+            pytest.param(0, 0, "limit must be at least 1.", id="zero_limit"),
+            pytest.param(1, -1, "offset must not be negative.", id="negative_offset"),
+        ],
+    )
+    async def test_get_user_sessions_invalid_page_raises_value_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        limit: int,
+        offset: int,
+        message: str,
+    ):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            await service.get_user_sessions(USER_KEY, limit=limit, offset=offset)
+
+
+class TestRevokeSession:
+    async def test_revoke_session_own_active_session_revokes_it(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+    ):
+        states_at_commit: list[tuple[datetime | None, SessionRevocationReason | None]] = []
+        unit_of_work.on_commit = lambda: states_at_commit.append(
+            (active_session.revoked_at, active_session.revoked_reason)
+        )
+
+        with capture_logs() as logs:
+            await service.revoke_session(USER_KEY, active_session.id)
+
+        assert states_at_commit == [(NOW, SessionRevocationReason.REVOKED_BY_USER)]
+        assert session_store.locked_ids == [active_session.id]
+        assert session_store.updated == [active_session]
+        assert logs == [
+            {
+                "event": "user_session_revoked",
+                "user_id": USER_KEY,
+                "session_id": str(active_session.id),
+                "log_level": "info",
+            }
+        ]
+
+    async def test_revoke_session_reads_clock_after_acquiring_session_lock(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        clock: FakeClock,
+        active_session: FakeUserSession,
+    ):
+        clock_reads_at_lock: list[int] = []
+        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+
+        await service.revoke_session(USER_KEY, active_session.id)
+
+        assert clock_reads_at_lock == [0]
+        assert active_session.revoked_at == NOW
+
+    async def test_revoke_session_unknown_id_raises_session_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        unknown_id = uuid4()
+
+        with capture_logs() as logs:
+            with pytest.raises(SessionNotFound):
+                await service.revoke_session(USER_KEY, unknown_id)
+
+        assert session_store.locked_ids == [unknown_id]
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+        assert logs == []
+
+    @pytest.mark.parametrize("make_state", UNAVAILABLE_STATES)
+    async def test_revoke_session_unavailable_own_session_raises_session_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+        make_state: Callable[[FakeUserSession], None],
+    ):
+        make_state(active_session)
+        original_session = dataclasses.replace(active_session)
+
+        with capture_logs() as logs:
+            with pytest.raises(SessionNotFound):
+                await service.revoke_session(USER_KEY, active_session.id)
+
+        assert active_session == original_session
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+        assert logs == []
+
+    @pytest.mark.parametrize(
+        "make_state", [pytest.param(keep_active, id="active"), *UNAVAILABLE_STATES]
+    )
+    async def test_revoke_session_other_users_session_raises_session_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        make_state: Callable[[FakeUserSession], None],
+    ):
+        other_session = await add_active_session(session_store, user_key=OTHER_USER_KEY)
+        make_state(other_session)
+        original_session = dataclasses.replace(other_session)
+
+        with capture_logs() as logs:
+            with pytest.raises(SessionNotFound):
+                await service.revoke_session(USER_KEY, other_session.id)
+
+        assert other_session == original_session
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+        assert logs == [
+            {
+                "event": "user_session_permission_denied",
+                "user_id": USER_KEY,
+                "session_id": str(other_session.id),
+                "log_level": "warning",
+            }
+        ]
+
+
+class TestRevokeOtherSessions:
+    @pytest.mark.parametrize(
+        "other_session_count",
+        [pytest.param(0, id="none_revoked"), pytest.param(2, id="some_revoked")],
+    )
+    async def test_revoke_other_sessions_revokes_all_except_current(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+        other_session_count: int,
+    ):
+        other_sessions = [
+            await add_active_session(session_store, user_key=USER_KEY)
+            for _ in range(other_session_count)
+        ]
+        other_users_session = await add_active_session(session_store, user_key=OTHER_USER_KEY)
+        revocations_at_commit: list[list[datetime | None]] = []
+        unit_of_work.on_commit = lambda: revocations_at_commit.append(
+            [user_session.revoked_at for user_session in other_sessions]
+        )
+
+        with capture_logs() as logs:
+            revoked_count = await service.revoke_other_sessions(
+                USER_KEY, current_session_id=active_session.id
+            )
+
+        assert revoked_count == other_session_count
+        assert revocations_at_commit == [[NOW] * other_session_count]
+        for user_session in other_sessions:
+            assert user_session.revoked_reason == SessionRevocationReason.REVOKED_BY_USER
+        assert active_session.revoked_at is None
+        assert other_users_session.revoked_at is None
+        assert logs == [
+            {
+                "event": "user_sessions_revoked",
+                "user_id": USER_KEY,
+                "revoked_count": other_session_count,
+                "log_level": "info",
+            }
+        ]

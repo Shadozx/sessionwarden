@@ -20,6 +20,7 @@ from sessionwarden.errors import (
     InvalidToken,
     PasswordTooLong,
     PasswordTooShort,
+    SessionNotFound,
     UserNotFound,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH, password_length
@@ -42,6 +43,7 @@ from sessionwarden.rules import (
     calculate_new_session_expiry,
     calculate_refreshed_session_expiry,
     classify_refresh_secret,
+    is_session_active,
 )
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 
@@ -53,6 +55,16 @@ class ResolvedRefreshToken(Generic[SessionT]):
     user_session: SessionT
     match: RefreshTokenMatch
     now: datetime
+
+
+@dataclass(frozen=True)
+class SessionPage(Generic[SessionT]):
+    """One page of a user's active sessions, most recently used first."""
+
+    items: list[SessionT]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 class AuthService(Generic[UserT, SessionT, KeyT]):
@@ -321,6 +333,70 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         await self._unit_of_work.commit()
 
         logger.info("password_update_success", user_id=user_key, revoked_count=revoked_count)
+
+    async def get_user_sessions(
+        self, user_key: KeyT, *, limit: int, offset: int
+    ) -> SessionPage[SessionT]:
+        """Active sessions of a user, for a "where you are signed in" screen."""
+
+        if limit < 1:
+            raise ValueError("limit must be at least 1.")
+        if offset < 0:
+            raise ValueError("offset must not be negative.")
+
+        # One row past the page tells whether another page follows, without a count query
+        rows = await self._session_store.get_active_by_user(
+            user_key, self._now(), limit=limit + 1, offset=offset
+        )
+
+        return SessionPage(
+            items=list(rows[:limit]), limit=limit, offset=offset, has_more=len(rows) > limit
+        )
+
+    async def revoke_session(self, user_key: KeyT, session_id: UUID) -> None:
+        """Revoke one active session of the user; any other session is reported as not found."""
+
+        user_session = await self._session_store.get_by_id_for_update(session_id)
+        if user_session is None:
+            raise SessionNotFound
+
+        if self._session_store.user_key_of(user_session) != user_key:
+            logger.warning(
+                "user_session_permission_denied", user_id=user_key, session_id=str(session_id)
+            )
+
+            raise SessionNotFound
+
+        # Read after the lock, so a request that waited for it sees the time it actually acts at
+        now = self._now()
+        fields = session_fields(user_session)
+        if not is_session_active(
+            revoked_at=fields.revoked_at, expires_at=fields.expires_at, now=now
+        ):
+            raise SessionNotFound
+
+        fields.revoked_at = now
+        fields.revoked_reason = SessionRevocationReason.REVOKED_BY_USER
+
+        await self._session_store.update(user_session)
+        await self._unit_of_work.commit()
+
+        logger.info("user_session_revoked", user_id=user_key, session_id=str(session_id))
+
+    async def revoke_other_sessions(self, user_key: KeyT, *, current_session_id: UUID) -> int:
+        """Revoke every active session of the user except the current one; returns how many."""
+
+        revoked_count = await self._session_store.revoke_active_except(
+            user_key,
+            keep_session_id=current_session_id,
+            now=self._now(),
+            reason=SessionRevocationReason.REVOKED_BY_USER,
+        )
+        await self._unit_of_work.commit()
+
+        logger.info("user_sessions_revoked", user_id=user_key, revoked_count=revoked_count)
+
+        return revoked_count
 
     async def ensure_email_available(self, email: str) -> None:
         """Raise EmailAlreadyRegistered if the email belongs to a user; for registration."""
