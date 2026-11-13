@@ -23,10 +23,10 @@ from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, par
 from tests.fakes import (
     FakeClock,
     FakePasswordHasher,
-    FakeSession,
     FakeSessionStore,
     FakeUnitOfWork,
     FakeUser,
+    FakeUserSession,
     FakeUserStore,
 )
 from tests.jwt_helpers import read_jwt_claims
@@ -126,7 +126,7 @@ def service(
     session_store: FakeSessionStore,
     unit_of_work: FakeUnitOfWork,
     clock: FakeClock,
-) -> AuthService[FakeUser, FakeSession, int]:
+) -> AuthService[FakeUser, FakeUserSession, int]:
     return AuthService(
         config=CONFIG,
         password_hasher=password_hasher,
@@ -137,13 +137,13 @@ def service(
     )
 
 
-def only_session(session_store: FakeSessionStore) -> FakeSession:
+def only_session(session_store: FakeSessionStore) -> FakeUserSession:
     (user_session,) = session_store.sessions.values()
 
     return user_session
 
 
-def assert_tokens_name_session(tokens: TokenPair, user_session: FakeSession) -> None:
+def assert_tokens_name_session(tokens: TokenPair, user_session: FakeUserSession) -> None:
     claims = read_jwt_claims(tokens.access_token)
     assert claims["sub"] == str(USER_KEY)
     assert claims["sid"] == str(user_session.id)
@@ -170,7 +170,7 @@ class TestStartSession:
     )
     async def test_start_session_creates_session_and_returns_tokens_for_it(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         user: FakeUser,
@@ -190,7 +190,7 @@ class TestStartSession:
 
     async def test_start_session_long_user_agent_sets_truncated_value(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         user: FakeUser,
     ):
@@ -202,7 +202,7 @@ class TestStartSession:
 
     async def test_start_session_deletes_only_sessions_expired_before_now(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         user: FakeUser,
     ):
@@ -216,7 +216,7 @@ class TestStartSession:
 
     async def test_start_session_naive_clock_raises_value_error(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         clock: FakeClock,
@@ -231,7 +231,9 @@ class TestStartSession:
         assert unit_of_work.commits == 0
 
     @staticmethod
-    async def add_session(session_store: FakeSessionStore, *, expires_at: datetime) -> FakeSession:
+    async def add_session(
+        session_store: FakeSessionStore, *, expires_at: datetime
+    ) -> FakeUserSession:
         return await session_store.create(
             session_id=uuid4(),
             user_key=USER_KEY,
@@ -247,7 +249,7 @@ class TestStartSession:
 class TestAuthenticate:
     async def test_authenticate_valid_password_returns_tokens_for_new_session(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -273,7 +275,7 @@ class TestAuthenticate:
 
     async def test_authenticate_mixed_case_email_finds_user(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
     ):
         await service.authenticate(f"  {EMAIL.title()} ", PASSWORD, user_agent=None)
@@ -282,7 +284,7 @@ class TestAuthenticate:
 
     async def test_authenticate_commits_before_verifying_password(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         unit_of_work: FakeUnitOfWork,
@@ -305,7 +307,7 @@ class TestAuthenticate:
 
     async def test_authenticate_unknown_email_commits_before_dummy_verify(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         unit_of_work: FakeUnitOfWork,
     ):
@@ -328,7 +330,7 @@ class TestAuthenticate:
     )
     async def test_authenticate_unknown_email_raises_invalid_credentials(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
@@ -353,7 +355,7 @@ class TestAuthenticate:
 
     async def test_authenticate_wrong_password_raises_invalid_credentials(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -379,7 +381,7 @@ class TestAuthenticate:
     )
     async def test_authenticate_full_hash_queue_raises_auth_service_busy(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -399,7 +401,7 @@ class TestAuthenticate:
 
     async def test_authenticate_outdated_hash_updates_hashed_password(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -431,7 +433,7 @@ class TestAuthenticate:
 
     async def test_authenticate_outdated_hash_rehashes_before_locking(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
     ):
@@ -446,7 +448,7 @@ class TestAuthenticate:
 
     async def test_authenticate_fresh_hash_skips_rehash(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
     ):
@@ -458,7 +460,7 @@ class TestAuthenticate:
 
     async def test_authenticate_full_queue_skips_rehash(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -494,7 +496,7 @@ class TestAuthenticate:
     )
     async def test_authenticate_password_changed_after_verification_raises_invalid_credentials(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -530,7 +532,7 @@ class TestAuthenticate:
 
     async def test_authenticate_hash_changed_without_password_change_returns_tokens(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
@@ -553,7 +555,7 @@ class TestAuthenticate:
 
     async def test_authenticate_user_deleted_after_verification_raises_invalid_credentials(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         user_store: FakeUserStore,
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
@@ -580,7 +582,7 @@ class TestAuthenticate:
 
 class TestEnsureEmailAvailable:
     async def test_ensure_email_available_free_email_raises_nothing(
-        self, service: AuthService[FakeUser, FakeSession, int]
+        self, service: AuthService[FakeUser, FakeUserSession, int]
     ):
         await service.ensure_email_available(f"other-{EMAIL}")
 
@@ -589,14 +591,14 @@ class TestEnsureEmailAvailable:
         [pytest.param(EMAIL, id="same_case"), pytest.param(EMAIL.upper(), id="other_case")],
     )
     async def test_ensure_email_available_taken_email_raises_email_already_registered(
-        self, service: AuthService[FakeUser, FakeSession, int], email: str
+        self, service: AuthService[FakeUser, FakeUserSession, int], email: str
     ):
         with pytest.raises(EmailAlreadyRegistered):
             await service.ensure_email_available(email)
 
 
 @pytest.fixture
-async def active_session(session_store: FakeSessionStore) -> FakeSession:
+async def active_session(session_store: FakeSessionStore) -> FakeUserSession:
     return await session_store.create(
         session_id=uuid4(),
         user_key=USER_KEY,
@@ -609,33 +611,33 @@ async def active_session(session_store: FakeSessionStore) -> FakeSession:
     )
 
 
-def refresh_token_for(user_session: FakeSession, secret: str = REFRESH_SECRET) -> str:
+def refresh_token_for(user_session: FakeUserSession, secret: str = REFRESH_SECRET) -> str:
     return CODEC.create_refresh_token(user_session.id, secret)
 
 
-def forged_token_for(user_session: FakeSession, signature: str) -> str:
+def forged_token_for(user_session: FakeUserSession, signature: str) -> str:
     return f"{user_session.id}.{REFRESH_SECRET}.{signature}"
 
 
-def without_revocation(user_session: FakeSession) -> FakeSession:
+def without_revocation(user_session: FakeUserSession) -> FakeUserSession:
     return dataclasses.replace(user_session, revoked_at=None, revoked_reason=None)
 
 
-def keep_unrotated(user_session: FakeSession) -> None:
+def keep_unrotated(user_session: FakeUserSession) -> None:
     pass
 
 
-def set_unrelated_previous(user_session: FakeSession) -> None:
+def set_unrelated_previous(user_session: FakeUserSession) -> None:
     user_session.previous_refresh_token_hash = hash_refresh_secret(OTHER_RANDOM_SECRET)
     user_session.rotated_at = NOW
 
 
-def expire_rotation_grace(user_session: FakeSession) -> None:
+def expire_rotation_grace(user_session: FakeUserSession) -> None:
     user_session.previous_refresh_token_hash = hash_refresh_secret(WRONG_SECRET)
     user_session.rotated_at = NOW - CONFIG.refresh_reuse_grace - ONE_MICROSECOND
 
 
-def set_previous_without_rotated_at(user_session: FakeSession) -> None:
+def set_previous_without_rotated_at(user_session: FakeUserSession) -> None:
     user_session.previous_refresh_token_hash = hash_refresh_secret(WRONG_SECRET)
 
 
@@ -649,7 +651,7 @@ REUSE_STATES = [
 
 
 def rotate_away_from_presented(
-    user_session: FakeSession, *, rotation_age: timedelta, current_secret: str
+    user_session: FakeUserSession, *, rotation_age: timedelta, current_secret: str
 ) -> None:
     """Make REFRESH_SECRET the previous secret and current_secret the current one."""
 
@@ -661,10 +663,10 @@ def rotate_away_from_presented(
 class TestRefresh:
     async def test_refresh_reads_clock_after_acquiring_session_lock(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         clock: FakeClock,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
     ):
         clock_reads_at_lock: list[int] = []
         session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
@@ -677,11 +679,11 @@ class TestRefresh:
 
     async def test_refresh_naive_clock_raises_value_error(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         clock: FakeClock,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
     ):
         original_session = dataclasses.replace(active_session)
         clock.now = NAIVE_NOW
@@ -702,10 +704,10 @@ class TestRefresh:
     )
     async def test_refresh_current_secret_rotates_secret_and_sets_expiration(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         session_age: timedelta,
         expected_remaining_lifetime: timedelta,
     ):
@@ -737,7 +739,7 @@ class TestRefresh:
 
     # Sessions issued before secrets were derived hold a random one, and it must keep working
     async def test_refresh_random_current_secret_updates_to_derived_secret(
-        self, service: AuthService[FakeUser, FakeSession, int], active_session: FakeSession
+        self, service: AuthService[FakeUser, FakeUserSession, int], active_session: FakeUserSession
     ):
         original_generation = active_session.refresh_generation
         assert REFRESH_SECRET != CODEC.derive_refresh_secret(active_session.id, original_generation)
@@ -753,7 +755,7 @@ class TestRefresh:
     @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
     async def test_refresh_malformed_token_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         token: str,
@@ -769,10 +771,10 @@ class TestRefresh:
     @pytest.mark.parametrize("signature", FORGED_SIGNATURES)
     async def test_refresh_invalid_signature_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         signature: str,
     ):
         with capture_logs() as logs:
@@ -792,7 +794,7 @@ class TestRefresh:
 
     async def test_refresh_unknown_session_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
     ):
@@ -819,10 +821,10 @@ class TestRefresh:
     )
     async def test_refresh_revoked_session_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         revoked_reason: SessionRevocationReason,
     ):
         revoked_at = NOW - ONE_SECOND
@@ -852,10 +854,10 @@ class TestRefresh:
     )
     async def test_refresh_expired_session_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         elapsed_since_expiration: timedelta,
     ):
         active_session.expires_at = NOW - elapsed_since_expiration
@@ -878,10 +880,10 @@ class TestRefresh:
     @pytest.mark.parametrize("rotation_age", WITHIN_GRACE_AGES)
     async def test_refresh_previous_secret_in_grace_returns_current_successor(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         rotation_age: timedelta,
     ):
         current_secret = CODEC.derive_refresh_secret(
@@ -920,10 +922,10 @@ class TestRefresh:
 
     async def test_refresh_previous_secret_with_random_current_raises_invalid_token(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
     ):
         rotate_away_from_presented(
             active_session, rotation_age=timedelta(0), current_secret=OTHER_RANDOM_SECRET
@@ -948,15 +950,15 @@ class TestRefresh:
     @pytest.mark.parametrize("make_rotation_state", REUSE_STATES)
     async def test_refresh_reused_secret_commits_revocation_before_raising(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
-        make_rotation_state: Callable[[FakeSession], None],
+        active_session: FakeUserSession,
+        make_rotation_state: Callable[[FakeUserSession], None],
     ):
         make_rotation_state(active_session)
         unrevoked = dataclasses.replace(active_session)
-        states_at_commit: list[tuple[list[FakeSession], object, object]] = []
+        states_at_commit: list[tuple[list[FakeUserSession], object, object]] = []
 
         def record_state() -> None:
             states_at_commit.append(
@@ -988,11 +990,11 @@ class TestRefresh:
 class TestLogout:
     async def test_logout_current_secret_revokes_session(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         clock: FakeClock,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
     ):
         clock_reads_at_lock: list[int] = []
         session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
@@ -1017,7 +1019,7 @@ class TestLogout:
     @pytest.mark.parametrize("token", MALFORMED_REFRESH_TOKENS)
     async def test_logout_malformed_token_skips_revocation(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
         token: str,
@@ -1032,10 +1034,10 @@ class TestLogout:
     @pytest.mark.parametrize("signature", FORGED_SIGNATURES)
     async def test_logout_invalid_signature_skips_revocation(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         signature: str,
     ):
         with capture_logs() as logs:
@@ -1054,7 +1056,7 @@ class TestLogout:
 
     async def test_logout_unknown_session_skips_revocation(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
     ):
@@ -1082,11 +1084,11 @@ class TestLogout:
     )
     async def test_logout_reused_secret_revokes_session_as_reuse(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
-        make_rotation_state: Callable[[FakeSession], None],
+        active_session: FakeUserSession,
+        make_rotation_state: Callable[[FakeUserSession], None],
     ):
         make_rotation_state(active_session)
         unrevoked = dataclasses.replace(active_session)
@@ -1113,9 +1115,9 @@ class TestLogout:
     @pytest.mark.parametrize("rotation_age", WITHIN_GRACE_AGES)
     async def test_logout_previous_secret_in_grace_revokes_session(
         self,
-        service: AuthService[FakeUser, FakeSession, int],
+        service: AuthService[FakeUser, FakeUserSession, int],
         unit_of_work: FakeUnitOfWork,
-        active_session: FakeSession,
+        active_session: FakeUserSession,
         rotation_age: timedelta,
     ):
         rotate_away_from_presented(
