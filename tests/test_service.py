@@ -82,10 +82,14 @@ MALFORMED_REFRESH_TOKENS = [
     pytest.param("", id="empty"),
     pytest.param("malformed-token", id="malformed"),
     pytest.param("invalid-uuid.secret.signature", id="invalid_uuid"),
+    # Outside the ASCII format: rejected as malformed before the signature is checked, so a
+    # lone surrogate cannot fail to encode there
+    pytest.param(f"{uuid4()}.secret.підроблений-підпис", id="non_ascii"),
+    pytest.param(f"{uuid4()}.\ud800.signature", id="lone_surrogate"),
 ]
 FORGED_SIGNATURES = [
     pytest.param("forged-signature", id="ascii"),
-    pytest.param("підроблений-підпис", id="non_ascii"),
+    pytest.param("0" * 64, id="wrong_hex"),
 ]
 WITHIN_GRACE_AGES = [
     pytest.param(ONE_SECOND, id="within_grace"),

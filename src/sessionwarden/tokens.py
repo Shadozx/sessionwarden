@@ -47,6 +47,10 @@ def hash_refresh_secret(secret: str) -> str:
 def parse_refresh_token(token: str) -> ParsedRefreshToken | None:
     if len(token) > MAX_REFRESH_TOKEN_LENGTH:
         return None
+    # The format is ASCII only; anything else, a lone surrogate among it, would fail to encode
+    # when the signature is checked
+    if not token.isascii():
+        return None
 
     parts = token.split(".")
     if len(parts) != REFRESH_TOKEN_PART_COUNT or not all(parts):
@@ -97,6 +101,10 @@ class TokenCodec:
         made valid in the future (int(iat) > now, int(nbf) > now) is rejected. The library never
         writes nbf, but a token that has it is held to it.
         """
+
+        # A JWT is ASCII only; PyJWT would fail to encode anything else, a lone surrogate among it
+        if not token.isascii():
+            raise InvalidToken
 
         try:
             claims: dict[str, Any] = jwt.decode(

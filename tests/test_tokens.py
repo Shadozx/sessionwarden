@@ -64,6 +64,9 @@ MALFORMED_REFRESH_TOKENS = [
     pytest.param(f"{{{uuid4()}}}.secret.signature", id="braced_uuid"),
     pytest.param(f"urn:uuid:{uuid4()}.secret.signature", id="urn_uuid"),
     pytest.param(f"{uuid4().hex}.secret.signature", id="uuid_without_hyphens"),
+    pytest.param(f"{uuid4()}.секрет.signature", id="non_ascii_secret"),
+    pytest.param(f"{uuid4()}.secret.підпис", id="non_ascii_signature"),
+    pytest.param(f"{uuid4()}.\ud800.signature", id="lone_surrogate"),
 ]
 
 JWT_SEGMENT_COUNT = 3
@@ -93,6 +96,8 @@ MALFORMED_TOKENS = [
     pytest.param("!!!.!!!.!!!", id="not_base64"),
     pytest.param(assemble_test_jwt(b"not json", TEST_CONFIG.secret_key), id="body_not_json"),
     pytest.param(assemble_test_jwt(b"[1]", TEST_CONFIG.secret_key), id="body_not_an_object"),
+    pytest.param("заголовок.claims.підпис", id="non_ascii"),
+    pytest.param("header.\ud800.signature", id="lone_surrogate"),
 ]
 
 # Made once by the code these functions were extracted from, with the keys, time
