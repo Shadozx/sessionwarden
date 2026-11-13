@@ -144,6 +144,18 @@ class TestArgon2Hasher:
             assert ARGON2_MEMORY_COST_KIB == EXPECTED_ARGON2_MEMORY_COST_KIB
             assert ARGON2_PARALLELISM == EXPECTED_ARGON2_PARALLELISM
 
+        def test_init_two_hashers_hash_different_dummy_passwords(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            backends = [mocker.Mock(), mocker.Mock()]
+            for backend in backends:
+                hasher_factory(backend=backend)
+
+            first_dummy_password, second_dummy_password = (
+                backend.hash.call_args.args[0] for backend in backends
+            )
+            assert first_dummy_password != second_dummy_password
+
     class TestHash:
         async def test_hash_returns_hash_with_pinned_parameters(self, hasher_factory):
             hasher = hasher_factory()
@@ -204,21 +216,22 @@ class TestArgon2Hasher:
             assert not await hasher.verify(WRONG_PASSWORD, ORIGINAL_PASSWORD_HASH)
 
     class TestVerifyDummy:
-        async def test_verify_dummy_any_password_returns_false(self, hasher_factory):
-            hasher = hasher_factory()
-
-            assert not await hasher.verify_dummy(TEST_PASSWORD)
-
-        async def test_verify_dummy_uses_backend_hash(self, hasher_factory, mocker: MockerFixture):
+        async def test_verify_dummy_checks_password_against_dummy_hash(
+            self, hasher_factory, mocker: MockerFixture
+        ):
             backend = mocker.Mock()
             backend.hash.return_value = TEST_PASSWORD_HASH
-            backend.verify.return_value = False
             hasher = hasher_factory(backend=backend)
 
-            assert not await hasher.verify_dummy(TEST_PASSWORD)
+            await hasher.verify_dummy(TEST_PASSWORD)
 
             backend.hash.assert_called_once()
             backend.verify.assert_called_once_with(TEST_PASSWORD_HASH, TEST_PASSWORD)
+
+        async def test_verify_dummy_real_argon2_completes_without_error(self, hasher_factory):
+            hasher = hasher_factory()
+
+            await hasher.verify_dummy(TEST_PASSWORD)
 
     class TestNeedsRehash:
         async def test_needs_rehash_fresh_hash_returns_false(self, hasher_factory):

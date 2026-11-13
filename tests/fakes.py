@@ -248,10 +248,9 @@ class FakePasswordHasher:
 
         return self._verify_outcome(self.verify_result)
 
-    async def verify_dummy(self, plain_password: str) -> bool:
+    async def verify_dummy(self, plain_password: str) -> None:
         self.verify_dummy_calls.append(plain_password)
-
-        return self._verify_outcome(False)
+        self._verify_outcome(False)
 
     def needs_rehash(self, hashed_password: str) -> bool:
         self.needs_rehash_calls.append(hashed_password)

@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +27,8 @@ ARGON2_HASH_LENGTH_BYTES = 32
 ARGON2_SALT_LENGTH_BYTES = 16
 ARGON2_TYPE = Type.ID
 
-DUMMY_PASSWORD = "dummy-password-never-matched"
+# Random for each hasher, so no known password matches the dummy hash
+DUMMY_PASSWORD_BYTES = 32
 
 
 def normalize_password(password: str) -> str:
@@ -81,7 +83,7 @@ class Argon2Hasher:
         )
         # Computed from this backend rather than hardcoded: a fixed hash would keep the parameters
         # it was made with, and a failed login for an unknown email would stop costing the same.
-        self._dummy_password_hash = self._backend.hash(DUMMY_PASSWORD)
+        self._dummy_password_hash = self._backend.hash(secrets.token_urlsafe(DUMMY_PASSWORD_BYTES))
         self._executor = ThreadPoolExecutor(
             max_workers=concurrency, thread_name_prefix="password-hash"
         )
@@ -97,8 +99,13 @@ class Argon2Hasher:
             partial(self._verify_password, normalize_password(plain_password), hashed_password)
         )
 
-    async def verify_dummy(self, plain_password: str) -> bool:
-        return await self.verify(plain_password, self._dummy_password_hash)
+    async def verify_dummy(self, plain_password: str) -> None:
+        """Spend the time a real check takes, for a login with no stored hash to check against.
+
+        Returns nothing, so a caller cannot let anyone in on its result.
+        """
+
+        await self.verify(plain_password, self._dummy_password_hash)
 
     def needs_rehash(self, hashed_password: str) -> bool:
         # Only parses the hash string and compares parameters, no Argon2 runs, so it stays

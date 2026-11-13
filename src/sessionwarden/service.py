@@ -101,7 +101,10 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         if verified_hash is not None:
             is_password_valid = await self._password_hasher.verify(password, verified_hash)
         else:
-            is_password_valid = await self._password_hasher.verify_dummy(password)
+            # Only takes the time a real check would, so the response does not tell whether the
+            # email is registered
+            await self._password_hasher.verify_dummy(password)
+            is_password_valid = False
 
         if existing_user is None or not is_password_valid:
             log_fields = (
