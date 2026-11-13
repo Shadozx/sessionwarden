@@ -315,11 +315,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     ) -> None:
         """Set a new password and revoke every session of the user, the current one included."""
 
-        new_password_length = password_length(new_password)
-        if new_password_length < self._config.min_password_length:
-            raise PasswordTooShort(self._config.min_password_length)
-        if new_password_length > MAX_PASSWORD_LENGTH:
-            raise PasswordTooLong(MAX_PASSWORD_LENGTH)
+        self._check_new_password_length(new_password)
 
         # No password this long can have been set, so it is wrong without asking Argon2
         if password_length(current_password) > MAX_PASSWORD_LENGTH:
@@ -437,6 +433,17 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return revoked_count
 
+    async def hash_new_password(self, password: str) -> str:
+        """Hash a password being set, once it fits the length limits; for registration.
+
+        Raises PasswordTooShort or PasswordTooLong, so a new account meets the same policy as a
+        password change.
+        """
+
+        self._check_new_password_length(password)
+
+        return await self._password_hasher.hash(password)
+
     async def ensure_email_available(self, email: str) -> None:
         """Raise EmailAlreadyRegistered if the email belongs to a user; for registration."""
 
@@ -512,6 +519,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         )
 
         return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
+
+    def _check_new_password_length(self, password: str) -> None:
+        length = password_length(password)
+        if length < self._config.min_password_length:
+            raise PasswordTooShort(self._config.min_password_length)
+        if length > MAX_PASSWORD_LENGTH:
+            raise PasswordTooLong(MAX_PASSWORD_LENGTH)
 
     @staticmethod
     def _session_id_from_claim(session_claim: object) -> UUID | None:

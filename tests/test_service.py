@@ -1501,6 +1501,9 @@ class TestChangePassword:
         ("new_password", "error_class", "limit_name", "limit"),
         [
             pytest.param(
+                "", PasswordTooShort, "min_length", CONFIG.min_password_length, id="empty"
+            ),
+            pytest.param(
                 "n" * (CONFIG.min_password_length - 1),
                 PasswordTooShort,
                 "min_length",
@@ -1998,3 +2001,78 @@ class TestResolveAccessToken:
 
         with pytest.raises(ValueError, match=NAIVE_CLOCK_PATTERN):
             await service.resolve_access_token(access_token_for(active_session))
+
+
+class TestHashNewPassword:
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param("n" * CONFIG.min_password_length, id="min_length"),
+            pytest.param(NEW_PASSWORD, id="between_limits"),
+            pytest.param("n" * MAX_PASSWORD_LENGTH, id="max_length"),
+        ],
+    )
+    async def test_hash_new_password_within_limits_returns_hash(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        unit_of_work: FakeUnitOfWork,
+        password: str,
+    ):
+        password_hasher.hash_result = NEW_HASH
+
+        hashed_password = await service.hash_new_password(password)
+
+        assert hashed_password == NEW_HASH
+        assert password_hasher.hash_calls == [password]
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        ("password", "error_class", "limit_name", "limit"),
+        [
+            pytest.param(
+                "", PasswordTooShort, "min_length", CONFIG.min_password_length, id="empty"
+            ),
+            pytest.param(
+                "n" * (CONFIG.min_password_length - 1),
+                PasswordTooShort,
+                "min_length",
+                CONFIG.min_password_length,
+                id="too_short",
+            ),
+            pytest.param(
+                "n" * (MAX_PASSWORD_LENGTH + 1),
+                PasswordTooLong,
+                "max_length",
+                MAX_PASSWORD_LENGTH,
+                id="too_long",
+            ),
+        ],
+    )
+    async def test_hash_new_password_out_of_limits_raises_length_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        password: str,
+        error_class: type[Exception],
+        limit_name: str,
+        limit: int,
+    ):
+        with pytest.raises(error_class) as exc_info:
+            await service.hash_new_password(password)
+
+        assert getattr(exc_info.value, limit_name) == limit
+        assert password_hasher.hash_calls == []
+
+    async def test_hash_new_password_full_hash_queue_raises_auth_service_busy(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+    ):
+        error = AuthServiceBusy(PENDING_COUNT)
+        password_hasher.hash_error = error
+
+        with pytest.raises(AuthServiceBusy) as exc_info:
+            await service.hash_new_password(NEW_PASSWORD)
+
+        assert exc_info.value is error

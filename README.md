@@ -194,7 +194,9 @@ A password change revokes every session of the user, the current one included.
 
 Registration stays in the application, since it creates the application's own rows. It takes
 two things from the library: `await auth.ensure_email_available(email)` and
-`await password_hasher.hash(password)`.
+`await auth.hash_new_password(password)`. The second checks the same length limits as a
+password change and raises `PasswordTooShort` or `PasswordTooLong`; calling
+`password_hasher.hash` directly would skip them.
 
 ### Other ways of signing in
 
