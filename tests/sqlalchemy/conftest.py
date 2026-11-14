@@ -1,0 +1,35 @@
+from collections.abc import AsyncIterator, Iterator
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from testcontainers.postgres import PostgresContainer
+
+from tests.sqlalchemy.models import MODEL_BASES
+
+POSTGRES_IMAGE = "postgres:15-alpine"
+
+
+@pytest.fixture(scope="session")
+def postgres_url() -> Iterator[str]:
+    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
+        yield postgres.get_connection_url()
+
+
+@pytest.fixture
+async def engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
+    engine = create_async_engine(postgres_url)
+
+    async with engine.begin() as connection:
+        for base in MODEL_BASES:
+            await connection.run_sync(base.metadata.create_all)
+
+    yield engine
+
+    # Both shapes share the sessionrevocationreason type, which neither metadata can drop
+    # while the other's tables use it. Safe only because the database is the container's:
+    # never point postgres_url at a database of any other use.
+    async with engine.begin() as connection:
+        await connection.execute(text("DROP SCHEMA public CASCADE"))
+        await connection.execute(text("CREATE SCHEMA public"))
+    await engine.dispose()

@@ -13,12 +13,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# asyncio pulls in greenlet on every platform; the stores run on AsyncSession
 sqlalchemy = [
-    "sqlalchemy~=2.0.41",
+    "sqlalchemy[asyncio]~=2.0.41",
 ]
 
 [dependency-groups]
 dev = [
+    # The tests cover the SQLAlchemy layer, so the dev environment always has the extra
+    "sessionwarden[sqlalchemy]",
+    "asyncpg~=0.31.0",
+    "testcontainers~=4.14.2",
     "pytest~=9.0.2",
     "pytest-asyncio~=1.3.0",
     "pytest-mock~=3.15.1",
@@ -48,6 +53,11 @@ files = ["src", "tests"]
 # tests import it
 mypy_path = "src"
 explicit_package_bases = true
+
+# Ships without type information; only the test fixtures use it
+[[tool.mypy.overrides]]
+module = ["testcontainers.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

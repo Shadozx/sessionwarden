@@ -16,8 +16,7 @@ from uuid import UUID
 
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import AuthServiceBusy
-
-INITIAL_PASSWORD_VERSION = 0
+from sessionwarden.rules import INITIAL_PASSWORD_VERSION
 
 
 @dataclass

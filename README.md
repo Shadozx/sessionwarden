@@ -63,11 +63,16 @@ class User(Base, UserAuthMixin):  # adds email, hashed_password, password_versio
 class UserSession(Base, UserSessionMixin):  # adds secrets, lifetimes, revocation
     __tablename__ = "user_sessions"
 
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
 ```
 
 The library finds the user key and the session's link to the user through SQLAlchemy, so it
-requires neither `id` nor `user_id` as names. Migrations stay with the application.
+requires neither `id` nor `user_id` as names. Migrations stay with the application; the
+columns the mixins add are listed under [Schema](#schema).
+
+`UserSessionMixin` declares `__table_args__` for its check constraint. A session model that
+declares its own `__table_args__` replaces it and loses the check, so the index on the
+foreign key goes on the column itself, with `index=True`.
 
 ### Configuration, once at startup
 
@@ -212,7 +217,51 @@ pair = await auth.start_session(user, user_agent=request.headers.get("user-agent
 
 Refresh, logout and revocation then work the same as after password login.
 
+## Schema
+
+The columns the mixins add, as Postgres reports them. The application adds its own key, the
+session's foreign key and any columns of its own, and generates the migrations. A change to
+this schema comes only in a minor or major version.
+
+The library sets no server defaults: `password_changed_at`, `password_version`, `id`,
+`refresh_generation`, `created_at` and `last_used_at` get their defaults in Python.
+
+| Model | Column | Type | Nullable |
+|---|---|---|---|
+| user | email | VARCHAR(255) | no |
+| user | hashed_password | VARCHAR(255) | no |
+| user | password_changed_at | TIMESTAMP WITH TIME ZONE | no |
+| user | password_version | INTEGER | no |
+| session | id | UUID | no |
+| session | refresh_token_hash | VARCHAR(64) | no |
+| session | previous_refresh_token_hash | VARCHAR(64) | yes |
+| session | refresh_generation | INTEGER | no |
+| session | rotated_at | TIMESTAMP WITH TIME ZONE | yes |
+| session | user_agent | VARCHAR(512) | yes |
+| session | created_at | TIMESTAMP WITH TIME ZONE | no |
+| session | last_used_at | TIMESTAMP WITH TIME ZONE | no |
+| session | expires_at | TIMESTAMP WITH TIME ZONE | no |
+| session | revoked_at | TIMESTAMP WITH TIME ZONE | yes |
+| session | revoked_reason | sessionrevocationreason | yes |
+
+| Model | Constraint | Definition |
+|---|---|---|
+| user | unique | email |
+| session | primary key | id |
+| session | check_user_session_revoked_reason_matches_revoked_at | (revoked_at IS NULL) = (revoked_reason IS NULL) |
+
+| Enum | Values |
+|---|---|
+| sessionrevocationreason | LOGOUT, REUSE_DETECTED, REVOKED_BY_USER, PASSWORD_CHANGED |
+
+The unique constraint on `email` is named by Postgres or by the application's naming
+convention. The check constraint has a name of its own, but a naming convention with a `ck`
+template rewrites it as well: under such a convention the migration carries the rewritten
+name, not the one in the table above.
+
 ## Development
+
+Tests of the SQLAlchemy layer run against Postgres in a container, so Docker must be running.
 
 ```bash
 uv sync
