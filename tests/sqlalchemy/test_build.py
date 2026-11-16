@@ -1,0 +1,376 @@
+import re
+import uuid
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from sqlalchemy import CheckConstraint, ForeignKey, Index, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+import sessionwarden.sqlalchemy.build as build_module
+from sessionwarden.config import AuthConfig
+from sessionwarden.enums import SessionRevocationReason
+from sessionwarden.passwords import Argon2Hasher
+from sessionwarden.sqlalchemy import UserAuthMixin, UserSessionMixin, build_auth_service
+from sessionwarden.sqlalchemy.build import ModelNames, inspect_models
+from sessionwarden.sqlalchemy.models import REVOKED_REASON_CHECK_NAME, REVOKED_REASON_CHECK_SQL
+from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession, UuidKeyUser, UuidKeyUserSession
+
+CONFIG = AuthConfig(
+    secret_key="test-secret-key-that-is-long-enough-for-build",
+    refresh_hmac_key="test-refresh-hmac-key-that-is-long-enough-for-build",
+    refresh_secret_key="test-refresh-secret-key-that-is-long-enough-for-build",
+    email_fingerprint_key="test-email-fingerprint-key-that-is-long-enough-for-build",
+    issuer="test-issuer",
+    audience="test-audience",
+)
+EMAIL = "user@example.com"
+PASSWORD = "correct-horse-battery"
+USERNAME = "user"
+USER_AGENT = "build-test-agent"
+
+
+class BrokenBase(DeclarativeBase):
+    pass
+
+
+class PlainUser(BrokenBase):
+    __tablename__ = "plain_users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class OwnerUser(BrokenBase, UserAuthMixin):
+    __tablename__ = "owner_users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class CompositeKeyUser(BrokenBase, UserAuthMixin):
+    __tablename__ = "composite_key_users"
+
+    tenant_id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class PlainSession(BrokenBase):
+    __tablename__ = "plain_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+class SessionWithoutOwner(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_without_owner"
+
+
+class SessionWithTwoOwners(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_two_owners"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+    created_by_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+class SessionWithoutIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_without_index"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithOwnTableArgs(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_own_table_args"
+    __table_args__ = ()
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+def table_args_with(index: Index) -> tuple[Any, ...]:
+    """An application's own __table_args__: its index plus a copy of the mixin's check."""
+
+    return (index, CheckConstraint(REVOKED_REASON_CHECK_SQL, name=REVOKED_REASON_CHECK_NAME))
+
+
+class SessionWithExpressionIndexOnly(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_expression_index_only"
+    # Lists no columns at all
+    __table_args__ = table_args_with(
+        Index("ix_sessions_with_expression_index_only_agent", text("lower(user_agent)"))
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithMixedIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_mixed_index"
+    # Its columns list only user_id, but the index starts with the expression, so a filter by
+    # user_id alone cannot use it
+    __table_args__ = table_args_with(
+        Index("ix_sessions_with_mixed_index_agent_user", text("lower(user_agent)"), "user_id")
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithExtraExpressionIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_extra_expression_index"
+    __table_args__ = table_args_with(
+        Index("ix_sessions_with_extra_expression_index_agent", text("lower(user_agent)"))
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+class SessionWithNamedIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_named_index"
+    # Names the column as a string, which SQLAlchemy resolves to the column itself
+    __table_args__ = table_args_with(Index("ix_sessions_with_named_index_user", "user_id"))
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithCompositeIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_composite_index"
+    __table_args__ = table_args_with(
+        Index("ix_sessions_with_composite_index_user_used", "user_id", "last_used_at")
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithUnresolvedForeignKey(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_unresolved_foreign_key"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+    device_id: Mapped[int | None] = mapped_column(ForeignKey("missing_devices.id"))
+
+
+class SessionWithForeignKeyToMissingColumn(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_foreign_key_to_missing_column"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+    approved_by_id: Mapped[int | None] = mapped_column(ForeignKey("owner_users.missing_column"))
+
+
+class UnmappedUser(UserAuthMixin):
+    pass
+
+
+BROKEN_MODELS = [
+    pytest.param(
+        PlainUser,
+        IntKeyUserSession,
+        "PlainUser must inherit UserAuthMixin.",
+        id="user_without_mixin",
+    ),
+    pytest.param(
+        OwnerUser,
+        PlainSession,
+        "PlainSession must inherit UserSessionMixin.",
+        id="session_without_mixin",
+    ),
+    pytest.param(
+        UnmappedUser,
+        IntKeyUserSession,
+        "UnmappedUser must be a mapped SQLAlchemy model.",
+        id="unmapped_user",
+    ),
+    pytest.param(
+        CompositeKeyUser,
+        SessionWithoutOwner,
+        "CompositeKeyUser must have a single-column primary key.",
+        id="composite_key",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithoutOwner,
+        "SessionWithoutOwner must have exactly one foreign key to OwnerUser.id; found 0.",
+        id="no_foreign_key",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithTwoOwners,
+        "SessionWithTwoOwners must have exactly one foreign key to OwnerUser.id; found 2.",
+        id="two_foreign_keys",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithoutIndex,
+        "SessionWithoutIndex.user_id must be indexed: declare it with index=True.",
+        id="foreign_key_without_index",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithExpressionIndexOnly,
+        "SessionWithExpressionIndexOnly.user_id must be indexed: declare it with index=True.",
+        id="expression_index_only",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithMixedIndex,
+        "SessionWithMixedIndex.user_id must be indexed: declare it with index=True.",
+        id="index_starting_with_expression",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithUnresolvedForeignKey,
+        "SessionWithUnresolvedForeignKey.device_id has a foreign key to missing_devices.id that "
+        "SQLAlchemy cannot resolve: the tables must share one metadata, and the target must "
+        "exist.",
+        id="unresolved_foreign_key",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithForeignKeyToMissingColumn,
+        "SessionWithForeignKeyToMissingColumn.approved_by_id has a foreign key to "
+        "owner_users.missing_column that SQLAlchemy cannot resolve: the tables must share one "
+        "metadata, and the target must exist.",
+        id="foreign_key_to_missing_column",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithOwnTableArgs,
+        "SessionWithOwnTableArgs has lost the check constraint of UserSessionMixin: a "
+        "__table_args__ of its own replaces the mixin's.",
+        id="table_args_replaced",
+    ),
+]
+
+OWNER_USER_NAMES = ModelNames("id", "user_id")
+
+OWN_TABLE_ARGS_SESSIONS = [
+    pytest.param(SessionWithExtraExpressionIndex, id="extra_expression_index"),
+    pytest.param(SessionWithNamedIndex, id="index_naming_column"),
+    pytest.param(SessionWithCompositeIndex, id="composite_index_starting_with_owner"),
+]
+
+SHAPES = [
+    pytest.param(IntKeyUser, IntKeyUserSession, ModelNames("id", "user_id"), id="int_key"),
+    pytest.param(UuidKeyUser, UuidKeyUserSession, ModelNames("pk", "owner_pk"), id="uuid_key"),
+]
+
+
+@pytest.fixture(scope="module")
+def password_hasher() -> Iterator[Argon2Hasher]:
+    hasher = Argon2Hasher(concurrency=1, max_queue=4)
+    yield hasher
+    hasher.shutdown()
+
+
+def make_user(user_model: type[Any], hashed_password: str) -> Any:
+    if user_model is IntKeyUser:
+        return IntKeyUser(email=EMAIL, username=USERNAME, hashed_password=hashed_password)
+    return UuidKeyUser(email=EMAIL, hashed_password=hashed_password)
+
+
+class TestInspectModels:
+    @pytest.mark.parametrize(("user_model", "session_model", "names"), SHAPES)
+    def test_inspect_models_valid_models_returns_key_and_owner_names(
+        self, user_model: type[Any], session_model: type[Any], names: ModelNames
+    ):
+        assert inspect_models(user_model, session_model) == names
+
+    @pytest.mark.parametrize("session_model", OWN_TABLE_ARGS_SESSIONS)
+    def test_inspect_models_own_table_args_indexes_returns_key_and_owner_names(
+        self, session_model: type[Any]
+    ):
+        names = inspect_models(OwnerUser, session_model)
+
+        assert names == OWNER_USER_NAMES
+
+    @pytest.mark.parametrize(("user_model", "session_model", "message"), BROKEN_MODELS)
+    def test_inspect_models_broken_models_raises_value_error(
+        self, user_model: type[Any], session_model: type[Any], message: str
+    ):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            inspect_models(user_model, session_model)
+
+
+class TestBuildAuthService:
+    @pytest.mark.parametrize(("user_model", "session_model", "message"), BROKEN_MODELS)
+    def test_build_auth_service_broken_models_raises_value_error_on_every_call(
+        self,
+        password_hasher: Argon2Hasher,
+        user_model: type[Any],
+        session_model: type[Any],
+        message: str,
+    ):
+        for _ in range(2):
+            with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+                build_auth_service(
+                    AsyncSession(expire_on_commit=False),
+                    user_model=user_model,
+                    session_model=session_model,
+                    config=CONFIG,
+                    password_hasher=password_hasher,
+                )
+
+    def test_build_auth_service_repeated_calls_inspect_models_once(
+        self, monkeypatch: pytest.MonkeyPatch, password_hasher: Argon2Hasher
+    ):
+        inspected: list[tuple[type[Any], type[Any]]] = []
+
+        def recording_inspect_models(user_model: type[Any], session_model: type[Any]) -> ModelNames:
+            inspected.append((user_model, session_model))
+            return inspect_models(user_model, session_model)
+
+        monkeypatch.setattr(build_module, "_names_by_models", {})
+        monkeypatch.setattr(build_module, "inspect_models", recording_inspect_models)
+
+        for _ in range(2):
+            build_auth_service(
+                AsyncSession(expire_on_commit=False),
+                user_model=OwnerUser,
+                session_model=SessionWithNamedIndex,
+                config=CONFIG,
+                password_hasher=password_hasher,
+            )
+
+        assert inspected == [(OwnerUser, SessionWithNamedIndex)]
+
+    def test_build_auth_service_session_expiring_on_commit_raises_value_error(
+        self, password_hasher: Argon2Hasher
+    ):
+        message = "db_session must be created with expire_on_commit=False."
+
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            build_auth_service(
+                AsyncSession(expire_on_commit=True),
+                user_model=IntKeyUser,
+                session_model=IntKeyUserSession,
+                config=CONFIG,
+                password_hasher=password_hasher,
+            )
+
+    @pytest.mark.parametrize(("user_model", "session_model", "names"), SHAPES)
+    async def test_build_auth_service_valid_models_serves_login_to_logout(
+        self,
+        db_session: AsyncSession,
+        password_hasher: Argon2Hasher,
+        user_model: type[Any],
+        session_model: type[Any],
+        names: ModelNames,
+    ):
+        auth = build_auth_service(
+            db_session,
+            user_model=user_model,
+            session_model=session_model,
+            config=CONFIG,
+            password_hasher=password_hasher,
+        )
+        user = make_user(user_model, await auth.hash_new_password(PASSWORD))
+        db_session.add(user)
+        await db_session.commit()
+
+        login_tokens = await auth.authenticate(EMAIL, PASSWORD, user_agent=USER_AGENT)
+        resolved_user, user_session = await auth.resolve_access_token(login_tokens.access_token)
+        refreshed_tokens = await auth.refresh(login_tokens.refresh_token)
+        await auth.logout(refreshed_tokens.refresh_token)
+
+        assert resolved_user is user
+        assert getattr(user_session, names.owner_name) == getattr(user, names.user_key_name)
+        assert user_session.user_agent == USER_AGENT
+        stored_reason = await db_session.scalar(
+            select(session_model.revoked_reason).where(session_model.id == user_session.id)
+        )
+        assert stored_reason == SessionRevocationReason.LOGOUT

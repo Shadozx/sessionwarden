@@ -23,9 +23,10 @@ HASHED_PASSWORD_MAX_LENGTH = 255
 REFRESH_TOKEN_HASH_LENGTH = 64
 
 REVOKED_REASON_CHECK_NAME = "check_user_session_revoked_reason_matches_revoked_at"
+REVOKED_REASON_CHECK_SQL = "(revoked_at IS NULL) = (revoked_reason IS NULL)"
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
@@ -36,7 +37,7 @@ class UserAuthMixin:
 
     password_changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
     )
 
     # Number of the current password. Changes only when the password is changed;
@@ -76,12 +77,12 @@ class UserSessionMixin:
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
     )
 
     last_used_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
     )
 
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -98,9 +99,4 @@ class UserSessionMixin:
     # check, so its index goes on the foreign key with index=True instead.
     @declared_attr.directive
     def __table_args__(cls) -> tuple[Any, ...]:
-        return (
-            CheckConstraint(
-                "(revoked_at IS NULL) = (revoked_reason IS NULL)",
-                name=REVOKED_REASON_CHECK_NAME,
-            ),
-        )
+        return (CheckConstraint(REVOKED_REASON_CHECK_SQL, name=REVOKED_REASON_CHECK_NAME),)

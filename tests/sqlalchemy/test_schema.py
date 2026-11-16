@@ -60,7 +60,7 @@ CHECK_CONSTRAINTS_QUERY = text(
 # Each test application adds its own columns on top of the mixins
 SHAPES = [
     pytest.param(IntKeyUser, {"id", "username"}, IntKeyUserSession, {"user_id"}, id="int_key"),
-    pytest.param(UuidKeyUser, {"pk"}, UuidKeyUserSession, {"owner_pk"}, id="uuid_key"),
+    pytest.param(UuidKeyUser, {"account_id"}, UuidKeyUserSession, {"account_id"}, id="uuid_key"),
 ]
 
 

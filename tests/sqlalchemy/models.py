@@ -1,8 +1,10 @@
 """Two application shapes the SQLAlchemy layer must serve alike.
 
 The first mirrors the source: an integer key named id and a session link named user_id. The
-second uses a UUID key named pk and a link named owner_pk, so the tests show the library
-relies on neither the names nor the type. Each shape has a metadata of its own.
+second uses a UUID key named pk and a link named owner_pk, both stored in columns named
+account_id, so the tests show the library relies on neither the names nor the type, and that
+it uses attribute names where they differ from column names. Each shape has a metadata of its
+own.
 """
 
 import uuid
@@ -38,14 +40,14 @@ class UuidKeyBase(DeclarativeBase):
 class UuidKeyUser(UuidKeyBase, UserAuthMixin):
     __tablename__ = "accounts"
 
-    pk: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    pk: Mapped[uuid.UUID] = mapped_column("account_id", primary_key=True, default=uuid.uuid4)
 
 
 class UuidKeyUserSession(UuidKeyBase, UserSessionMixin):
     __tablename__ = "account_sessions"
 
     owner_pk: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("accounts.pk", ondelete="CASCADE"), index=True
+        "account_id", ForeignKey("accounts.account_id", ondelete="CASCADE"), index=True
     )
 
 
