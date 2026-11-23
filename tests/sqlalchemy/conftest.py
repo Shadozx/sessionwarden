@@ -14,6 +14,9 @@ from tests.sqlalchemy.models import MODEL_BASES
 
 POSTGRES_IMAGE = "postgres:15-alpine"
 
+# How long the cleanup DROP SCHEMA waits for a lock held by a leftover transaction
+CLEANUP_LOCK_TIMEOUT_SECONDS = 5
+
 
 @pytest.fixture(scope="session")
 def postgres_url() -> Iterator[str]:
@@ -35,6 +38,12 @@ async def engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
     # while the other's tables use it. Safe only because the database is the container's:
     # never point postgres_url at a database of any other use.
     async with engine.begin() as connection:
+        # Local to this transaction: a session left open by a cancelled call fails the
+        # cleanup loudly instead of hanging it
+        await connection.execute(
+            text("SELECT set_config('lock_timeout', :value, true)"),
+            {"value": f"{CLEANUP_LOCK_TIMEOUT_SECONDS}s"},
+        )
         await connection.execute(text("DROP SCHEMA public CASCADE"))
         await connection.execute(text("CREATE SCHEMA public"))
     await engine.dispose()
