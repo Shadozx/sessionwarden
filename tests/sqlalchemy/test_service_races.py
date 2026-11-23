@@ -1,32 +1,46 @@
+import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import timedelta
 from typing import Any, TypeVar
 from uuid import UUID
 
 import pytest
+from argon2 import PasswordHasher, profiles
 from pytest_mock import MockerFixture
-from sqlalchemy import Row, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import Row, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 from structlog.typing import EventDict
 
 from sessionwarden.config import AuthConfig
 from sessionwarden.enums import SessionRevocationReason
-from sessionwarden.errors import InvalidToken
+from sessionwarden.errors import (
+    AuthError,
+    CurrentPasswordIncorrect,
+    InvalidCredentials,
+    InvalidToken,
+)
 from sessionwarden.passwords import (
     ARGON2_MIN_MEMORY_COST_KIB,
     ARGON2_MIN_PARALLELISM,
     ARGON2_MIN_TIME_COST,
     Argon2Hasher,
 )
-from sessionwarden.rules import INITIAL_REFRESH_GENERATION, RefreshTokenMatch
+from sessionwarden.rules import (
+    INITIAL_PASSWORD_VERSION,
+    INITIAL_REFRESH_GENERATION,
+    RefreshTokenMatch,
+)
 from sessionwarden.service import AuthService
 from sessionwarden.sqlalchemy import build_auth_service
-from sessionwarden.sqlalchemy.stores import SqlAlchemySessionStore
+from sessionwarden.sqlalchemy.stores import SqlAlchemySessionStore, SqlAlchemyUserStore
 from sessionwarden.tokens import TokenPair, parse_refresh_token
 from tests.sqlalchemy.concurrency import (
     CONCURRENCY_TIMEOUT_SECONDS,
     FirstCallGate,
+    count_checked_out_connections_while_held,
+    hold_argon2,
+    run_concurrently,
     run_second_behind_first,
 )
 from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession
@@ -51,16 +65,33 @@ PASSWORD = "correct-horse-battery"
 USERNAME = "user"
 USER_AGENT = "race-test-agent"
 
+NEW_PASSWORD = "new-" + PASSWORD
+FIRST_NEW_PASSWORD = "first-" + PASSWORD
+SECOND_NEW_PASSWORD = "second-" + PASSWORD
+
 GENERATION_AFTER_ONE_REFRESH = INITIAL_REFRESH_GENERATION + 1
+PASSWORD_VERSION_AFTER_ONE_CHANGE = INITIAL_PASSWORD_VERSION + 1
 REFRESH_SUCCESS_EVENT = "user_session_refresh_success"
 LOGOUT_SUCCESS_EVENT = "user_logout_success"
 REVOKED_SESSION_EVENT = "refresh_token_used_on_revoked_session"
+LOGIN_REJECTED_PASSWORD_CHANGED_EVENT = "user_authenticate_rejected_password_changed"
+PASSWORD_UPDATE_SUCCESS_EVENT = "password_update_success"
+PASSWORD_UPDATE_REJECTED_PASSWORD_CHANGED_EVENT = "password_update_rejected_password_changed"
+
+# Differs from the pinned parameters, so a hash made with it needs rehashing
+OUTDATED_PASSWORD_PARAMETERS = profiles.CHEAPEST
+EXPECTED_CHECKED_OUT_CONNECTIONS = 0
+# A password change runs both, the check of the current password and the new hash
+PASSWORD_CHANGE_ARGON2_OPERATIONS = [
+    pytest.param("verify", id="verify"),
+    pytest.param("hash", id="hash"),
+]
 
 
 class AuthCaller:
     """Calls the auth service as a request would: in a database session of its own.
 
-    An InvalidToken is returned rather than raised, so a call that is meant to fail does not
+    An AuthError is returned rather than raised, so a call that is meant to fail does not
     cancel the call it races against.
     """
 
@@ -74,7 +105,7 @@ class AuthCaller:
 
     async def __call__(
         self, operation: Callable[[IntKeyAuthService], Awaitable[T]]
-    ) -> T | InvalidToken:
+    ) -> T | AuthError:
         async with self._session_factory() as db_session:
             auth = build_auth_service(
                 db_session,
@@ -85,7 +116,7 @@ class AuthCaller:
             )
             try:
                 return await operation(auth)
-            except InvalidToken as error:
+            except AuthError as error:
                 return error
 
 
@@ -106,6 +137,49 @@ async def stored_session(
             ).where(IntKeyUserSession.id == session_id)
         )
         return result.one()
+
+
+async def stored_user(session_factory: async_sessionmaker[AsyncSession], user_key: int) -> Row[Any]:
+    # A session of its own, so the test reads what was committed, not an object in memory
+    async with session_factory() as db_session:
+        result = await db_session.execute(
+            select(IntKeyUser.hashed_password, IntKeyUser.password_version).where(
+                IntKeyUser.id == user_key
+            )
+        )
+        return result.one()
+
+
+async def store_outdated_password_hash(
+    session_factory: async_sessionmaker[AsyncSession], user_key: int
+) -> None:
+    # Written past the store, so the held update sees only the calls under test
+    outdated_hash = PasswordHasher.from_parameters(OUTDATED_PASSWORD_PARAMETERS).hash(PASSWORD)
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(IntKeyUser)
+            .where(IntKeyUser.id == user_key)
+            .values(hashed_password=outdated_hash)
+        )
+        await db_session.commit()
+
+
+async def log_in(auth_caller: AuthCaller, password: str) -> TokenPair | AuthError:
+    return await auth_caller(lambda auth: auth.authenticate(EMAIL, password, user_agent=USER_AGENT))
+
+
+async def change_password(
+    auth_caller: AuthCaller, user_key: int, new_password: str
+) -> None | AuthError:
+    return await auth_caller(
+        lambda auth: auth.change_password(
+            user_key, current_password=PASSWORD, new_password=new_password
+        )
+    )
+
+
+def logged_events(logs: list[EventDict]) -> list[str]:
+    return [log["event"] for log in logs]
 
 
 @pytest.fixture(scope="module")
@@ -129,26 +203,40 @@ def auth_caller(
 
 
 @pytest.fixture
-async def login_tokens(
-    session_factory: async_sessionmaker[AsyncSession],
-    password_hasher: Argon2Hasher,
-    auth_caller: AuthCaller,
-) -> TokenPair:
+async def user_key(
+    session_factory: async_sessionmaker[AsyncSession], password_hasher: Argon2Hasher
+) -> int:
+    user = IntKeyUser(
+        email=EMAIL, username=USERNAME, hashed_password=await password_hasher.hash(PASSWORD)
+    )
     async with session_factory() as db_session:
-        db_session.add(
-            IntKeyUser(
-                email=EMAIL,
-                username=USERNAME,
-                hashed_password=await password_hasher.hash(PASSWORD),
-            )
-        )
+        db_session.add(user)
         await db_session.commit()
 
+    return user.id
+
+
+@pytest.fixture
+async def login_tokens(user_key: int, auth_caller: AuthCaller) -> TokenPair:
     tokens = await auth_caller(
         lambda auth: auth.authenticate(EMAIL, PASSWORD, user_agent=USER_AGENT)
     )
     assert isinstance(tokens, TokenPair)
     return tokens
+
+
+@pytest.fixture
+def held_user_update(mocker: MockerFixture, user_key: int) -> FirstCallGate:
+    # Set up after the user is stored. The call that locks the user first reaches update
+    # first: a login only when it rehashes, a password change always.
+    gate = FirstCallGate()
+    mocker.patch.object(
+        SqlAlchemyUserStore,
+        "update",
+        autospec=True,
+        side_effect=gate.wrap(SqlAlchemyUserStore.update),
+    )
+    return gate
 
 
 @pytest.fixture
@@ -265,3 +353,170 @@ class TestRefreshConcurrency:
         assert logged_matches(logs, LOGOUT_SUCCESS_EVENT) == [RefreshTokenMatch.CURRENT.value]
         revoked_session_events = [log for log in logs if log["event"] == REVOKED_SESSION_EVENT]
         assert len(revoked_session_events) == 1
+
+
+class TestAuthenticateConcurrency:
+    async def test_authenticate_concurrent_rehash_returns_tokens_to_both(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+        user_key: int,
+        held_user_update: FirstCallGate,
+    ):
+        await store_outdated_password_hash(session_factory, user_key)
+
+        first_result, second_result = await run_second_behind_first(
+            log_in(auth_caller, PASSWORD),
+            log_in(auth_caller, PASSWORD),
+            gate=held_user_update,
+            session_factory=session_factory,
+        )
+
+        assert isinstance(first_result, TokenPair)
+        assert isinstance(second_result, TokenPair)
+        stored = await stored_user(session_factory, user_key)
+        assert await password_hasher.verify(PASSWORD, stored.hashed_password)
+        assert not password_hasher.needs_rehash(stored.hashed_password)
+        assert stored.password_version == INITIAL_PASSWORD_VERSION
+
+    async def test_authenticate_during_concurrent_password_change_raises_invalid_credentials(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_key: int,
+        held_user_update: FirstCallGate,
+    ):
+        with capture_logs() as logs:
+            change_result, login_result = await run_second_behind_first(
+                change_password(auth_caller, user_key, NEW_PASSWORD),
+                log_in(auth_caller, PASSWORD),
+                gate=held_user_update,
+                session_factory=session_factory,
+            )
+
+        assert change_result is None
+        assert isinstance(login_result, InvalidCredentials)
+        # The old password was right when the login checked it; only the version check after
+        # the lock can turn it down
+        assert logged_events(logs).count(LOGIN_REJECTED_PASSWORD_CHANGED_EVENT) == 1
+        assert isinstance(await log_in(auth_caller, NEW_PASSWORD), TokenPair)
+        assert isinstance(await log_in(auth_caller, PASSWORD), InvalidCredentials)
+
+    async def test_authenticate_during_argon2_releases_connection(
+        self,
+        mocker: MockerFixture,
+        auth_caller: AuthCaller,
+        engine: AsyncEngine,
+        user_key: int,
+    ):
+        gate = hold_argon2(mocker, "verify")
+
+        login_result, checked_out_connections = await run_concurrently(
+            log_in(auth_caller, PASSWORD),
+            count_checked_out_connections_while_held(gate, engine),
+        )
+
+        assert isinstance(login_result, TokenPair)
+        assert checked_out_connections == EXPECTED_CHECKED_OUT_CONNECTIONS
+
+
+class TestChangePasswordConcurrency:
+    async def test_change_password_during_concurrent_rehash_sets_new_password(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_key: int,
+        held_user_update: FirstCallGate,
+    ):
+        await store_outdated_password_hash(session_factory, user_key)
+
+        login_result, change_result = await run_second_behind_first(
+            log_in(auth_caller, PASSWORD),
+            change_password(auth_caller, user_key, NEW_PASSWORD),
+            gate=held_user_update,
+            session_factory=session_factory,
+        )
+
+        assert isinstance(login_result, TokenPair)
+        assert change_result is None
+        stored = await stored_user(session_factory, user_key)
+        assert stored.password_version == PASSWORD_VERSION_AFTER_ONE_CHANGE
+        assert isinstance(await log_in(auth_caller, NEW_PASSWORD), TokenPair)
+        assert isinstance(await log_in(auth_caller, PASSWORD), InvalidCredentials)
+
+    async def test_change_password_concurrent_second_raises_current_password_incorrect(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_key: int,
+        held_user_update: FirstCallGate,
+    ):
+        with capture_logs() as logs:
+            first_result, second_result = await run_second_behind_first(
+                change_password(auth_caller, user_key, FIRST_NEW_PASSWORD),
+                change_password(auth_caller, user_key, SECOND_NEW_PASSWORD),
+                gate=held_user_update,
+                session_factory=session_factory,
+            )
+
+        assert first_result is None
+        assert isinstance(second_result, CurrentPasswordIncorrect)
+        events = logged_events(logs)
+        assert events.count(PASSWORD_UPDATE_SUCCESS_EVENT) == 1
+        assert events.count(PASSWORD_UPDATE_REJECTED_PASSWORD_CHANGED_EVENT) == 1
+        stored = await stored_user(session_factory, user_key)
+        assert stored.password_version == PASSWORD_VERSION_AFTER_ONE_CHANGE
+        assert isinstance(await log_in(auth_caller, FIRST_NEW_PASSWORD), TokenPair)
+        assert isinstance(await log_in(auth_caller, SECOND_NEW_PASSWORD), InvalidCredentials)
+
+    @pytest.mark.parametrize("operation", PASSWORD_CHANGE_ARGON2_OPERATIONS)
+    async def test_change_password_during_argon2_leaves_user_unlocked(
+        self,
+        mocker: MockerFixture,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_key: int,
+        operation: str,
+    ):
+        gate = hold_argon2(mocker, operation)
+
+        async def lock_user_without_waiting() -> None:
+            await asyncio.wait_for(gate.entered.wait(), timeout=CONCURRENCY_TIMEOUT_SECONDS)
+
+            try:
+                # NOWAIT fails at once if the row is locked, so success proves it is free
+                async with session_factory() as db_session:
+                    await db_session.execute(
+                        select(IntKeyUser.id)
+                        .where(IntKeyUser.id == user_key)
+                        .with_for_update(nowait=True)
+                    )
+            finally:
+                gate.release.set()
+
+        change_result, _ = await run_concurrently(
+            change_password(auth_caller, user_key, NEW_PASSWORD),
+            lock_user_without_waiting(),
+        )
+
+        assert change_result is None
+
+    @pytest.mark.parametrize("operation", PASSWORD_CHANGE_ARGON2_OPERATIONS)
+    async def test_change_password_during_argon2_releases_connection(
+        self,
+        mocker: MockerFixture,
+        auth_caller: AuthCaller,
+        engine: AsyncEngine,
+        user_key: int,
+        operation: str,
+    ):
+        gate = hold_argon2(mocker, operation)
+
+        change_result, checked_out_connections = await run_concurrently(
+            change_password(auth_caller, user_key, NEW_PASSWORD),
+            count_checked_out_connections_while_held(gate, engine),
+        )
+
+        assert change_result is None
+        assert checked_out_connections == EXPECTED_CHECKED_OUT_CONNECTIONS
