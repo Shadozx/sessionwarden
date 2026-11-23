@@ -7,12 +7,15 @@ from functools import partial
 from threading import Lock
 from typing import TypeVar
 
+import structlog
 from argon2 import PasswordHasher, Type
-from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 from sessionwarden.errors import AuthServiceBusy
 
 T = TypeVar("T")
+
+logger = structlog.get_logger()
 
 # Default Argon2 cost parameters, written down so that a new argon2-cffi release cannot change
 # them unnoticed. The values are the defaults of argon2-cffi 25.1.0 (the RFC 9106 "low memory"
@@ -118,9 +121,15 @@ class Argon2Hasher:
         return await self._run(partial(self._hash_password, normalize_password(password)))
 
     async def verify(self, plain_password: str, hashed_password: str) -> bool:
-        return await self._run(
-            partial(self._verify_password, normalize_password(plain_password), hashed_password)
-        )
+        try:
+            return await self._run(
+                partial(self._verify_password, normalize_password(plain_password), hashed_password)
+            )
+        except (InvalidHashError, VerificationError):
+            # Logged here, not in the worker: the pool does not carry the request's context
+            # variables, so an event from the worker could not be tied to the request
+            logger.error("password_hash_invalid")
+            return False
 
     async def verify_dummy(self, plain_password: str) -> None:
         """Spend the time a real check takes, for a login with no stored hash to check against.
@@ -167,7 +176,9 @@ class Argon2Hasher:
     def _verify_password(self, plain_password: str, hashed_password: str) -> bool:
         try:
             return self._backend.verify(hashed_password, plain_password)
-        except (VerifyMismatchError, InvalidHashError):
+        except VerifyMismatchError:
+            # Caught here, as it is a VerificationError too; a hash that cannot be parsed
+            # raises on, for verify to log
             return False
 
     def shutdown(self) -> None:

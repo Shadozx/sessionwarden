@@ -8,6 +8,8 @@ import pytest
 from argon2 import Parameters, PasswordHasher, extract_parameters, profiles
 from argon2.low_level import ARGON2_VERSION
 from pytest_mock import MockerFixture
+from structlog.contextvars import bound_contextvars, merge_contextvars
+from structlog.testing import capture_logs
 
 from sessionwarden import passwords
 from sessionwarden.errors import AuthServiceBusy
@@ -56,6 +58,13 @@ ORIGINAL_PASSWORD_HASH = (
     "$argon2id$v=19$m=65536,t=3,p=4$FUq5iG/1s8u1ZiRwif6Grg$"
     "HFfw6qwYsW90NyF9RJ+hiolGXyOhMAbmqnihRFe9TOA"
 )
+# An Argon2 hash with its digest cut short: argon2 reads it as Argon2, then fails to decode
+# it, raising VerificationError rather than InvalidHashError
+DAMAGED_ARGON2_PASSWORD_HASH = (
+    "$argon2id$v=19$m=65536,t=3,p=4$xTG0jtSXBo1s0zjGzMVedA$ML4R668SfdHu81x70RhEapqM+lwTVI3Y+5h"
+)
+INVALID_HASH_LOG = {"event": "password_hash_invalid", "log_level": "error"}
+REQUEST_ID = "test-request-id"
 
 # "é" as one code point and as "e" followed by a combining acute accent
 COMPOSED_PASSWORD = "passéword"
@@ -278,6 +287,44 @@ class TestArgon2Hasher:
             assert await hasher.verify(TEST_PASSWORD, hashed_password)
             assert not await hasher.verify(WRONG_PASSWORD, hashed_password)
             assert not await hasher.verify(TEST_PASSWORD, INVALID_PASSWORD_HASH)
+
+        @pytest.mark.parametrize(
+            "stored_hash",
+            [
+                pytest.param(INVALID_PASSWORD_HASH, id="not_argon2"),
+                pytest.param(DAMAGED_ARGON2_PASSWORD_HASH, id="damaged_argon2"),
+            ],
+        )
+        async def test_verify_unparsable_hash_returns_false_and_logs_event(
+            self, hasher_factory, stored_hash: str
+        ):
+            hasher = hasher_factory()
+
+            with capture_logs() as logs:
+                is_password_valid = await hasher.verify(TEST_PASSWORD, stored_hash)
+
+            assert not is_password_valid
+            assert logs == [INVALID_HASH_LOG]
+
+        async def test_verify_unparsable_hash_logs_event_with_request_context(self, hasher_factory):
+            hasher = hasher_factory()
+
+            with (
+                bound_contextvars(request_id=REQUEST_ID),
+                capture_logs(processors=[merge_contextvars]) as logs,
+            ):
+                await hasher.verify(TEST_PASSWORD, DAMAGED_ARGON2_PASSWORD_HASH)
+
+            assert logs == [{**INVALID_HASH_LOG, "request_id": REQUEST_ID}]
+
+        async def test_verify_wrong_password_logs_nothing(self, hasher_factory):
+            hasher = hasher_factory()
+            hashed_password = await hasher.hash(TEST_PASSWORD)
+
+            with capture_logs() as logs:
+                await hasher.verify(WRONG_PASSWORD, hashed_password)
+
+            assert logs == []
 
         @pytest.mark.parametrize(
             ("hashed_form", "verified_form"),
