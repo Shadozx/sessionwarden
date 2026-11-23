@@ -203,6 +203,8 @@ class FakeUnitOfWork:
         self.rollbacks = 0
         # Runs at every commit, so a test can check what had been changed by then
         self.on_commit: Callable[[], None] | None = None
+        # Runs at every rollback, so a test can make the rollback itself fail
+        self.on_rollback: Callable[[], None] | None = None
 
     async def commit(self) -> None:
         self.commits += 1
@@ -211,6 +213,8 @@ class FakeUnitOfWork:
 
     async def rollback(self) -> None:
         self.rollbacks += 1
+        if self.on_rollback is not None:
+            self.on_rollback()
 
 
 class FakePasswordHasher:

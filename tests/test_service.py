@@ -1,6 +1,7 @@
+import asyncio
 import dataclasses
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -2162,3 +2163,154 @@ class TestHashNewPassword:
             await service.hash_new_password(NEW_PASSWORD)
 
         assert exc_info.value is error
+
+
+WriteCall = Callable[
+    [AuthService[FakeUser, FakeUserSession, int], FakeUser, FakeUserSession], Awaitable[object]
+]
+
+# Every method that writes or locks rows, each called so that it reaches its commit
+WRITE_METHOD_CALLS = [
+    pytest.param(
+        lambda service, user, user_session: service.start_session(user, user_agent=USER_AGENT),
+        id="start_session",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.authenticate(
+            EMAIL, PASSWORD, user_agent=USER_AGENT
+        ),
+        id="authenticate",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.refresh(refresh_token_for(user_session)),
+        id="refresh",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.logout(refresh_token_for(user_session)),
+        id="logout",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=NEW_PASSWORD
+        ),
+        id="change_password",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.revoke_session(USER_KEY, user_session.id),
+        id="revoke_session",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.revoke_other_sessions(
+            USER_KEY, current_session_id=user_session.id
+        ),
+        id="revoke_other_sessions",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.revoke_all_sessions(USER_KEY),
+        id="revoke_all_sessions",
+    ),
+]
+ROLLBACK_FAILED_LOG = {
+    "event": "transaction_rollback_failed",
+    "log_level": "error",
+    "exc_info": True,
+}
+
+
+def raise_error(error: BaseException) -> Callable[[], None]:
+    def raise_it() -> None:
+        raise error
+
+    return raise_it
+
+
+class TestRollbackOnError:
+    @pytest.mark.parametrize("call", WRITE_METHOD_CALLS)
+    async def test_write_method_failing_commit_rolls_back_and_raises_same_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        active_session: FakeUserSession,
+        call: WriteCall,
+    ):
+        error = RuntimeError("commit failed")
+        unit_of_work.on_commit = raise_error(error)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await call(service, user, active_session)
+
+        assert exc_info.value is error
+        assert unit_of_work.rollbacks == 1
+
+    @pytest.mark.parametrize("call", WRITE_METHOD_CALLS)
+    async def test_write_method_success_does_not_roll_back(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        active_session: FakeUserSession,
+        call: WriteCall,
+    ):
+        await call(service, user, active_session)
+
+        assert unit_of_work.rollbacks == 0
+
+    async def test_authenticate_wrong_password_rolls_back(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        password_hasher: FakePasswordHasher,
+    ):
+        password_hasher.verify_result = False
+
+        with pytest.raises(InvalidCredentials):
+            await service.authenticate(EMAIL, WRONG_PASSWORD, user_agent=USER_AGENT)
+
+        assert unit_of_work.rollbacks == 1
+
+    async def test_refresh_reused_token_rolls_back_after_committing_revocation(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+    ):
+        steps: list[str] = []
+        unit_of_work.on_commit = lambda: steps.append("commit")
+        unit_of_work.on_rollback = lambda: steps.append("rollback")
+
+        with pytest.raises(InvalidToken):
+            await service.refresh(refresh_token_for(active_session, WRONG_SECRET))
+
+        # The revocation is committed first, so the rollback after it has nothing to undo
+        assert steps == ["commit", "rollback"]
+        assert active_session.revoked_reason == SessionRevocationReason.REUSE_DETECTED
+
+    async def test_write_method_failing_rollback_logs_event_and_raises_original_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+    ):
+        commit_error = RuntimeError("commit failed")
+        unit_of_work.on_commit = raise_error(commit_error)
+        unit_of_work.on_rollback = raise_error(RuntimeError("rollback failed"))
+
+        with capture_logs() as logs, pytest.raises(RuntimeError) as exc_info:
+            await service.revoke_all_sessions(USER_KEY)
+
+        assert exc_info.value is commit_error
+        assert [log for log in logs if log["event"] == ROLLBACK_FAILED_LOG["event"]] == [
+            ROLLBACK_FAILED_LOG
+        ]
+
+    async def test_write_method_cancelled_does_not_roll_back(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+    ):
+        unit_of_work.on_commit = raise_error(asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.revoke_all_sessions(USER_KEY)
+
+        assert unit_of_work.rollbacks == 0

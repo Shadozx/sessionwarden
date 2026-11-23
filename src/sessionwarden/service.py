@@ -1,10 +1,11 @@
 """The authentication service: sessions, and password login on top of them."""
 
+import functools
 import hmac
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Generic, assert_never
+from typing import Any, Concatenate, Generic, ParamSpec, TypeVar, assert_never
 from uuid import UUID, uuid4
 
 import structlog
@@ -48,6 +49,33 @@ from sessionwarden.rules import (
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 
 logger = structlog.get_logger()
+
+P = ParamSpec("P")
+R = TypeVar("R")
+ServiceT = TypeVar("ServiceT", bound="AuthService[Any, Any, Any]")
+
+
+def _rolls_back_on_error(
+    method: Callable[Concatenate[ServiceT, P], Awaitable[R]],
+) -> Callable[Concatenate[ServiceT, P], Awaitable[R]]:
+    """Roll the database session back when the method fails, then raise the same error.
+
+    For the methods that write or lock rows: a failed call leaves no half-written change in
+    the application's session, and no row lock held until the application closes it.
+    Cancellation is let through without a rollback: awaiting the database in a cancelled task
+    could hang it, and the application's session cleanup rolls back as it closes.
+    """
+
+    @functools.wraps(method)
+    async def call_rolling_back_on_error(self: ServiceT, *args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await method(self, *args, **kwargs)
+        except Exception:
+            await self._roll_back_after_error()
+            raise
+
+    return call_rolling_back_on_error
+
 
 # One page is one query; an application may set a lower limit of its own
 MAX_SESSION_PAGE_LIMIT = 500
@@ -95,6 +123,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         self._clock = clock
         self._codec = TokenCodec(config)
 
+    @_rolls_back_on_error
     async def start_session(self, user: UserT, *, user_agent: str | None) -> TokenPair:
         """Start a session for a user whose identity is already verified, and commit it.
 
@@ -105,6 +134,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
+    @_rolls_back_on_error
     async def authenticate(self, email: str, password: str, *, user_agent: str | None) -> TokenPair:
         email = normalize_email(email)
         # No password this long can have been set, so it fails without reaching the database or
@@ -194,6 +224,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
+    @_rolls_back_on_error
     async def refresh(self, refresh_token: str) -> TokenPair:
         resolved = await self._resolve_refresh_token(refresh_token)
         if resolved is None:
@@ -245,6 +276,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
+    @_rolls_back_on_error
     async def logout(self, refresh_token: str) -> None:
         """End the session of a refresh token; a token that names no usable session is ignored."""
 
@@ -313,6 +345,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return user, user_session
 
+    @_rolls_back_on_error
     async def change_password(
         self, user_key: KeyT, *, current_password: str, new_password: str
     ) -> None:
@@ -393,6 +426,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             items=list(rows[:limit]), limit=limit, offset=offset, has_more=len(rows) > limit
         )
 
+    @_rolls_back_on_error
     async def revoke_session(self, user_key: KeyT, session_id: UUID) -> None:
         """Revoke one active session of the user; any other session is reported as not found."""
 
@@ -423,6 +457,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         logger.info("user_session_revoked", user_id=user_key, session_id=str(session_id))
 
+    @_rolls_back_on_error
     async def revoke_other_sessions(self, user_key: KeyT, *, current_session_id: UUID) -> int:
         """Revoke every active session of the user except the current one; returns how many."""
 
@@ -438,6 +473,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return revoked_count
 
+    @_rolls_back_on_error
     async def revoke_all_sessions(self, user_key: KeyT) -> int:
         """Revoke every active session of the user, the current one included; returns how many.
 
@@ -568,6 +604,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             raise ValueError("clock must return a timezone-aware datetime.")
 
         return now
+
+    async def _roll_back_after_error(self) -> None:
+        try:
+            await self._unit_of_work.rollback()
+        except Exception:
+            # Logged and dropped: the caller sees the error that failed the call, not this one
+            logger.exception("transaction_rollback_failed")
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of
