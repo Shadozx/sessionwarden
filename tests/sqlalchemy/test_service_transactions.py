@@ -34,7 +34,7 @@ from sessionwarden.rules import (
 from sessionwarden.service import AuthService
 from sessionwarden.sqlalchemy import build_auth_service
 from sessionwarden.sqlalchemy.stores import SqlAlchemySessionStore, SqlAlchemyUserStore
-from sessionwarden.tokens import TokenPair, parse_refresh_token
+from sessionwarden.tokens import TokenCodec, TokenPair, parse_refresh_token
 from tests.sqlalchemy.concurrency import (
     CONCURRENCY_TIMEOUT_SECONDS,
     FirstCallGate,
@@ -68,6 +68,9 @@ USER_AGENT = "race-test-agent"
 NEW_PASSWORD = "new-" + PASSWORD
 FIRST_NEW_PASSWORD = "first-" + PASSWORD
 SECOND_NEW_PASSWORD = "second-" + PASSWORD
+# Neither the current secret of a session nor its previous one, as in a reused token whose
+# grace window is over: signed validly, so only the secret check turns it down
+WRONG_SECRET = "wrong-refresh-secret"
 
 GENERATION_AFTER_ONE_REFRESH = INITIAL_REFRESH_GENERATION + 1
 PASSWORD_VERSION_AFTER_ONE_CHANGE = INITIAL_PASSWORD_VERSION + 1
@@ -107,17 +110,22 @@ class AuthCaller:
         self, operation: Callable[[IntKeyAuthService], Awaitable[T]]
     ) -> T | AuthError:
         async with self._session_factory() as db_session:
-            auth = build_auth_service(
-                db_session,
-                user_model=IntKeyUser,
-                session_model=IntKeyUserSession,
-                config=CONFIG,
-                password_hasher=self._password_hasher,
-            )
             try:
-                return await operation(auth)
+                return await operation(auth_in(db_session, self._password_hasher))
             except AuthError as error:
                 return error
+
+
+def auth_in(db_session: AsyncSession, password_hasher: Argon2Hasher) -> IntKeyAuthService:
+    """The service in a database session the caller keeps, to look at it after a failed call."""
+
+    return build_auth_service(
+        db_session,
+        user_model=IntKeyUser,
+        session_model=IntKeyUserSession,
+        config=CONFIG,
+        password_hasher=password_hasher,
+    )
 
 
 def logged_matches(logs: list[EventDict], event: str) -> list[str]:
@@ -180,6 +188,18 @@ async def change_password(
 
 def logged_events(logs: list[EventDict]) -> list[str]:
     return [log["event"] for log in logs]
+
+
+async def lock_without_waiting(
+    session_factory: async_sessionmaker[AsyncSession],
+    model: type[IntKeyUser] | type[IntKeyUserSession],
+    row_id: object,
+) -> None:
+    # NOWAIT fails at once if the row is locked, so success proves it is free
+    async with session_factory() as db_session:
+        await db_session.execute(
+            select(model.id).where(model.id == row_id).with_for_update(nowait=True)
+        )
 
 
 @pytest.fixture(scope="module")
@@ -485,13 +505,7 @@ class TestChangePasswordConcurrency:
             await asyncio.wait_for(gate.entered.wait(), timeout=CONCURRENCY_TIMEOUT_SECONDS)
 
             try:
-                # NOWAIT fails at once if the row is locked, so success proves it is free
-                async with session_factory() as db_session:
-                    await db_session.execute(
-                        select(IntKeyUser.id)
-                        .where(IntKeyUser.id == user_key)
-                        .with_for_update(nowait=True)
-                    )
+                await lock_without_waiting(session_factory, IntKeyUser, user_key)
             finally:
                 gate.release.set()
 
@@ -520,3 +534,56 @@ class TestChangePasswordConcurrency:
 
         assert change_result is None
         assert checked_out_connections == EXPECTED_CHECKED_OUT_CONNECTIONS
+
+
+class TestChangePasswordRollback:
+    async def test_change_password_failing_revocation_leaves_user_unlocked_and_unchanged(
+        self,
+        mocker: MockerFixture,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+        user_key: int,
+        session_id: UUID,
+    ):
+        stored_before = await stored_user(session_factory, user_key)
+        revocation_error = RuntimeError("Session revocation failed")
+        mocker.patch.object(
+            SqlAlchemySessionStore, "revoke_active", autospec=True, side_effect=revocation_error
+        )
+
+        async with session_factory() as db_session:
+            with pytest.raises(RuntimeError) as exc_info:
+                await auth_in(db_session, password_hasher).change_password(
+                    user_key, current_password=PASSWORD, new_password=NEW_PASSWORD
+                )
+
+            assert exc_info.value is revocation_error
+            # The session is still open: the lock is gone already, not when the session closes
+            await lock_without_waiting(session_factory, IntKeyUser, user_key)
+            # An application that commits after the error finds nothing of the change left
+            await db_session.commit()
+
+        assert await stored_user(session_factory, user_key) == stored_before
+        stored = await stored_session(session_factory, session_id)
+        assert stored.revoked_at is None
+
+
+class TestRefreshReuseRevocation:
+    async def test_refresh_reused_token_keeps_revocation_after_rollback(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+        session_id: UUID,
+    ):
+        reused_token = TokenCodec(CONFIG).create_refresh_token(session_id, WRONG_SECRET)
+
+        async with session_factory() as db_session:
+            with pytest.raises(InvalidToken):
+                await auth_in(db_session, password_hasher).refresh(reused_token)
+
+            # The session is still open: the revocation committed before the error released
+            # the lock
+            await lock_without_waiting(session_factory, IntKeyUserSession, session_id)
+
+        stored = await stored_session(session_factory, session_id)
+        assert stored.revoked_reason == SessionRevocationReason.REUSE_DETECTED
