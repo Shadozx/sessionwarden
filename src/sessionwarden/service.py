@@ -632,9 +632,11 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     async def _roll_back_after_error(self) -> None:
         try:
             await self._unit_of_work.rollback()
-        except Exception:
-            # Logged and dropped: the caller sees the error that failed the call, not this one
-            logger.exception("transaction_rollback_failed")
+        except Exception as error:
+            # Logged and dropped: the caller sees the error that failed the call, not this one.
+            # Only its type: a traceback would carry, through the error being handled, the frames
+            # of the failed call, with the password or refresh token in their locals.
+            logger.error("transaction_rollback_failed", error_type=type(error).__name__)
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of

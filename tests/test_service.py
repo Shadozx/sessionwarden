@@ -2289,7 +2289,7 @@ WRITE_METHOD_CALLS = [
 ROLLBACK_FAILED_LOG = {
     "event": "transaction_rollback_failed",
     "log_level": "error",
-    "exc_info": True,
+    "error_type": "RuntimeError",
 }
 
 
