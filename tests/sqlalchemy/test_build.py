@@ -29,6 +29,9 @@ EMAIL = "user@example.com"
 PASSWORD = "correct-horse-battery"
 USERNAME = "user"
 USER_AGENT = "build-test-agent"
+# Postgres text cannot hold NUL, and UTF-8 cannot encode a lone surrogate
+UNSTORABLE_USER_AGENT = "build\x00test\ud800agent"
+STORED_USER_AGENT = "buildtest?agent"
 
 
 class BrokenBase(DeclarativeBase):
@@ -374,3 +377,24 @@ class TestBuildAuthService:
             select(session_model.revoked_reason).where(session_model.id == user_session.id)
         )
         assert stored_reason == SessionRevocationReason.LOGOUT
+
+    async def test_build_auth_service_unstorable_user_agent_stores_cleaned_value(
+        self, db_session: AsyncSession, password_hasher: Argon2Hasher
+    ):
+        auth = build_auth_service(
+            db_session,
+            user_model=IntKeyUser,
+            session_model=IntKeyUserSession,
+            config=CONFIG,
+            password_hasher=password_hasher,
+        )
+        db_session.add(make_user(IntKeyUser, await auth.hash_new_password(PASSWORD)))
+        await db_session.commit()
+
+        tokens = await auth.authenticate(EMAIL, PASSWORD, user_agent=UNSTORABLE_USER_AGENT)
+
+        _, user_session = await auth.resolve_access_token(tokens.access_token)
+        stored_user_agent = await db_session.scalar(
+            select(IntKeyUserSession.user_agent).where(IntKeyUserSession.id == user_session.id)
+        )
+        assert stored_user_agent == STORED_USER_AGENT

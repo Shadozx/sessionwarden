@@ -68,6 +68,19 @@ CHANGED_HASH = "changed-password-hash"
 USER_AGENT = "unit-test-agent"
 PENDING_COUNT = 22
 
+LONE_SURROGATE_EMAIL = "us\ud800er@example.com"
+# Addresses no user can have; with the first two the database could not even be queried
+UNSUPPORTED_EMAILS = [
+    pytest.param("us\x00er@example.com", id="nul"),
+    pytest.param(LONE_SURROGATE_EMAIL, id="lone_surrogate"),
+    # The Kelvin sign, which lower-casing would turn into the ASCII "k" of kate@example.com
+    pytest.param("Kate@example.com", id="kelvin_sign"),
+]
+UNSUPPORTED_EMAIL_LOG = {
+    "event": "user_authenticate_rejected_unsupported_email",
+    "log_level": "warning",
+}
+
 # Commits of a successful login: the read transaction before Argon2, then the new session
 LOGIN_COMMIT_COUNT = 2
 # Commits of a rejected login: only the read transaction before Argon2
@@ -211,6 +224,37 @@ class TestStartSession:
 
         assert only_session(session_store).user_agent == truncated_user_agent
 
+    @pytest.mark.parametrize(
+        ("user_agent", "stored_user_agent"),
+        [
+            pytest.param("unit\x00agent", "unitagent", id="nul"),
+            pytest.param("unit\ud800agent", "unit?agent", id="lone_surrogate"),
+        ],
+    )
+    async def test_start_session_unstorable_user_agent_sets_cleaned_value(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        user: FakeUser,
+        user_agent: str,
+        stored_user_agent: str,
+    ):
+        await service.start_session(user, user_agent=user_agent)
+
+        assert only_session(session_store).user_agent == stored_user_agent
+
+    async def test_start_session_long_user_agent_with_nul_sets_value_cleaned_before_cut(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        user: FakeUser,
+    ):
+        longest_user_agent = "a" * USER_AGENT_MAX_LENGTH
+
+        await service.start_session(user, user_agent=f"\x00{longest_user_agent}")
+
+        assert only_session(session_store).user_agent == longest_user_agent
+
     async def test_start_session_deletes_only_sessions_expired_before_now(
         self,
         service: AuthService[FakeUser, FakeUserSession, int],
@@ -317,6 +361,38 @@ class TestAuthenticate:
         assert password_hasher.verify_dummy_calls == []
         assert session_store.sessions == {}
         assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("email", UNSUPPORTED_EMAILS)
+    async def test_authenticate_unsupported_email_raises_invalid_credentials(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        email: str,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidCredentials):
+                await service.authenticate(email, PASSWORD, user_agent=None)
+
+        assert logs == [UNSUPPORTED_EMAIL_LOG]
+        assert password_hasher.verify_calls == []
+        assert password_hasher.verify_dummy_calls == []
+        assert session_store.sessions == {}
+        # A commit follows every lookup, so none means the database was not reached
+        assert unit_of_work.commits == 0
+
+    async def test_authenticate_unsupported_email_with_too_long_password_raises_invalid_credentials(
+        self, service: AuthService[FakeUser, FakeUserSession, int]
+    ):
+        # The address cannot be encoded for the fingerprint the too-long event carries
+        with capture_logs() as logs:
+            with pytest.raises(InvalidCredentials):
+                await service.authenticate(
+                    LONE_SURROGATE_EMAIL, "p" * (MAX_PASSWORD_LENGTH + 1), user_agent=None
+                )
+
+        assert logs == [UNSUPPORTED_EMAIL_LOG]
 
     async def test_authenticate_mixed_case_email_finds_user(
         self,

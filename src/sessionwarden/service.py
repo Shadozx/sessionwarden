@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 import structlog
 
 from sessionwarden.config import AuthConfig
-from sessionwarden.emails import fingerprint_email, normalize_email
+from sessionwarden.emails import fingerprint_email, is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthServiceBusy,
@@ -53,6 +53,22 @@ logger = structlog.get_logger()
 P = ParamSpec("P")
 R = TypeVar("R")
 ServiceT = TypeVar("ServiceT", bound="AuthService[Any, Any, Any]")
+
+
+def _storable_user_agent(user_agent: str | None) -> str | None:
+    """The user agent as a session stores it: text Postgres can hold, within the column size.
+
+    It is the client's text, so it is kept approximately rather than failing the login: NUL,
+    which Postgres text cannot hold, is dropped, and a lone surrogate, which UTF-8 cannot
+    encode, becomes "?". Cleaned before it is cut, so no character is lost to the cleaning.
+    """
+
+    if user_agent is None:
+        return None
+
+    storable = user_agent.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+    return storable[:USER_AGENT_MAX_LENGTH]
 
 
 def _rolls_back_on_error(
@@ -137,6 +153,14 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     @_rolls_back_on_error
     async def authenticate(self, email: str, password: str, *, user_agent: str | None) -> TokenPair:
         email = normalize_email(email)
+        # No such address can have been registered, so it fails without reaching the database or
+        # Argon2. Checked first and logged without a fingerprint: an address holding a lone
+        # surrogate can be neither encoded for one nor sent to the database.
+        if not is_supported_email(email):
+            logger.warning("user_authenticate_rejected_unsupported_email")
+
+            raise InvalidCredentials
+
         # No password this long can have been set, so it fails without reaching the database or
         # Argon2; the answer does not depend on the email
         if password_length(password) > MAX_PASSWORD_LENGTH:
@@ -520,7 +544,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         user_session = await self._session_store.create(
             session_id=session_id,
             user_key=user_key,
-            user_agent=user_agent[:USER_AGENT_MAX_LENGTH] if user_agent is not None else None,
+            user_agent=_storable_user_agent(user_agent),
             refresh_generation=INITIAL_REFRESH_GENERATION,
             refresh_token_hash=hash_refresh_secret(secret),
             created_at=now,
