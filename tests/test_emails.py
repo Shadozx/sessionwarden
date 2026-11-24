@@ -13,6 +13,9 @@ from sessionwarden.emails import (
 NORMALIZED_EMAIL = "user@example.com"
 PADDED_EMAIL = f" \t{NORMALIZED_EMAIL}\n "
 MIXED_CASE_EMAIL = "User@Example.COM"
+NON_ASCII_MIXED_CASE_EMAIL = "Üser@Example.COM"
+# Starts with the Kelvin sign, which lower-cases to the ASCII "k" of kate@example.com
+KELVIN_SIGN_EMAIL = "Kate@example.com"
 
 FINGERPRINT_KEY = "test-email-fingerprint-key-that-is-long-enough"
 EXPECTED_FINGERPRINT_HEX_LENGTH = 16
@@ -33,6 +36,15 @@ class TestNormalizeEmail:
 
     def test_normalize_email_normalized_address_returns_same_address(self):
         assert normalize_email(NORMALIZED_EMAIL) == NORMALIZED_EMAIL
+
+    def test_normalize_email_non_ascii_address_returns_stripped_address_as_is(self):
+        assert normalize_email(f" {NON_ASCII_MIXED_CASE_EMAIL} ") == NON_ASCII_MIXED_CASE_EMAIL
+
+    def test_normalize_email_kelvin_sign_returns_unsupported_address(self):
+        normalized = normalize_email(KELVIN_SIGN_EMAIL)
+
+        assert normalized == KELVIN_SIGN_EMAIL
+        assert is_supported_email(normalized) is False
 
 
 class TestIsSupportedEmail:

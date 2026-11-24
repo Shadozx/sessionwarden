@@ -11,9 +11,16 @@ STORED_EMAIL_PATTERN = re.compile(r"[a-z0-9!#$%&'*+/=?^_`{|}~.-]+@[a-z0-9-]+(\.[
 
 
 def normalize_email(email: str) -> str:
-    """Canonical form of an address, used both to store it and to look it up."""
+    """Canonical form of an address, used both to store it and to look it up.
 
-    return email.strip().lower()
+    Only an ASCII address is lower-cased. Lower-casing turns some other characters into ASCII
+    ones (the Kelvin sign into "k"), so an unsupported address would become someone else's
+    supported one; kept as it is, it fails is_supported_email instead.
+    """
+
+    stripped = email.strip()
+
+    return stripped.lower() if stripped.isascii() else stripped
 
 
 def is_supported_email(email: str) -> bool:

@@ -25,7 +25,14 @@ class TestUserAuthMixin:
             assert user_model(email=email).email == email
 
         @pytest.mark.parametrize(
-            "email", ["користувач@example.com", "user@münchen.de", "invalid-email"]
+            "email",
+            [
+                "користувач@example.com",
+                "user@münchen.de",
+                "invalid-email",
+                # The Kelvin sign, which lower-cases to the ASCII "k" of kate@example.com
+                "Kate@example.com",
+            ],
         )
         def test_validate_email_unsupported_address_raises_value_error(
             self, user_model: type[IntKeyUser | UuidKeyUser], email: str
