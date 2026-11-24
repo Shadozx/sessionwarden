@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, TypeVar
 from uuid import UUID
@@ -19,6 +20,7 @@ from sessionwarden.errors import (
     CurrentPasswordIncorrect,
     InvalidCredentials,
     InvalidToken,
+    SessionNotFound,
 )
 from sessionwarden.passwords import (
     ARGON2_MIN_MEMORY_COST_KIB,
@@ -33,6 +35,7 @@ from sessionwarden.rules import (
 )
 from sessionwarden.service import AuthService
 from sessionwarden.sqlalchemy import build_auth_service
+from sessionwarden.sqlalchemy.models import utc_now
 from sessionwarden.sqlalchemy.stores import SqlAlchemySessionStore, SqlAlchemyUserStore
 from sessionwarden.tokens import TokenCodec, TokenPair, parse_refresh_token
 from tests.sqlalchemy.concurrency import (
@@ -68,6 +71,7 @@ USER_AGENT = "race-test-agent"
 NEW_PASSWORD = "new-" + PASSWORD
 FIRST_NEW_PASSWORD = "first-" + PASSWORD
 SECOND_NEW_PASSWORD = "second-" + PASSWORD
+ONE_DAY = timedelta(days=1)
 # Neither the current secret of a session nor its previous one, as in a reused token whose
 # grace window is over: signed validly, so only the secret check turns it down
 WRONG_SECRET = "wrong-refresh-secret"
@@ -587,3 +591,102 @@ class TestRefreshReuseRevocation:
 
         stored = await stored_session(session_factory, session_id)
         assert stored.revoked_reason == SessionRevocationReason.REUSE_DETECTED
+
+
+@asynccontextmanager
+async def row_locked(
+    session_factory: async_sessionmaker[AsyncSession],
+    model: type[IntKeyUser] | type[IntKeyUserSession],
+    row_id: object,
+) -> AsyncIterator[None]:
+    """Hold the row lock in a transaction of its own until the block ends."""
+
+    async with session_factory() as db_session:
+        await db_session.execute(select(model.id).where(model.id == row_id).with_for_update())
+        yield
+
+
+async def revoke_stored_session(
+    session_factory: async_sessionmaker[AsyncSession], session_id: UUID
+) -> None:
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(IntKeyUserSession)
+            .where(IntKeyUserSession.id == session_id)
+            .values(revoked_at=utc_now(), revoked_reason=SessionRevocationReason.LOGOUT)
+        )
+        await db_session.commit()
+
+
+async def expire_stored_session(
+    session_factory: async_sessionmaker[AsyncSession], session_id: UUID
+) -> None:
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(IntKeyUserSession)
+            .where(IntKeyUserSession.id == session_id)
+            .values(expires_at=utc_now() - ONE_DAY)
+        )
+        await db_session.commit()
+
+
+# Calls with a refresh token, and what each returns when the token's session is finished:
+# refresh turns it down, logout ignores it
+REFRESH_TOKEN_CALLS = [
+    pytest.param(lambda auth, token: auth.refresh(token), InvalidToken, id="refresh"),
+    pytest.param(lambda auth, token: auth.logout(token), type(None), id="logout"),
+]
+FINISHED_SESSION_STATES = [
+    pytest.param(revoke_stored_session, id="revoked"),
+    pytest.param(expire_stored_session, id="expired"),
+]
+
+
+class TestFinishedSessionLock:
+    """A finished or foreign session is turned down without waiting for its row lock.
+
+    Otherwise a stream of requests with one token queues on that row, each holding a database
+    connection, and the token stays such a weapon after its session is revoked.
+    """
+
+    @pytest.mark.parametrize("make_finished", FINISHED_SESSION_STATES)
+    @pytest.mark.parametrize(("call", "expected_type"), REFRESH_TOKEN_CALLS)
+    async def test_refresh_token_call_finished_session_returns_without_waiting_for_lock(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        login_tokens: TokenPair,
+        session_id: UUID,
+        make_finished: Callable[[async_sessionmaker[AsyncSession], UUID], Awaitable[None]],
+        call: Callable[[IntKeyAuthService, str], Awaitable[object]],
+        expected_type: type,
+    ):
+        await make_finished(session_factory, session_id)
+
+        async with row_locked(session_factory, IntKeyUserSession, session_id):
+            result = await asyncio.wait_for(
+                auth_caller(lambda auth: call(auth, login_tokens.refresh_token)),
+                timeout=CONCURRENCY_TIMEOUT_SECONDS,
+            )
+
+        assert isinstance(result, expected_type)
+
+    async def test_revoke_session_other_users_session_returns_without_waiting_for_lock(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_key: int,
+        session_id: UUID,
+    ):
+        # No user owns the session under this key
+        other_user_key = user_key + 1
+
+        async with row_locked(session_factory, IntKeyUserSession, session_id):
+            result = await asyncio.wait_for(
+                auth_caller(lambda auth: auth.revoke_session(other_user_key, session_id)),
+                timeout=CONCURRENCY_TIMEOUT_SECONDS,
+            )
+
+        assert isinstance(result, SessionNotFound)
+        stored = await stored_session(session_factory, session_id)
+        assert stored.revoked_at is None

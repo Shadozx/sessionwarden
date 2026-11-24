@@ -280,6 +280,22 @@ class TestSessionStoreContract:
             assert found.previous_refresh_token_hash == REFRESH_TOKEN_HASH
             assert found.rotated_at == NOW
 
+    class TestGetById:
+        @pytest.mark.parametrize("make_state", INACTIVE_STATES)
+        async def test_get_by_id_inactive_session_returns_it(
+            self, store_case: StoreCase, make_state: SessionState
+        ):
+            # The service decides what an inactive session means, so the store still returns it
+            user_session = await add_session(store_case, await store_case.add_user(EMAIL))
+            await make_state(store_case, user_session)
+
+            assert await store_case.session_store.get_by_id(user_session.id) is user_session
+
+        async def test_get_by_id_unknown_id_returns_none(self, store_case: StoreCase):
+            await add_session(store_case, await store_case.add_user(EMAIL))
+
+            assert await store_case.session_store.get_by_id(uuid.uuid4()) is None
+
     class TestGetByIdForUpdate:
         @pytest.mark.parametrize("make_state", INACTIVE_STATES)
         async def test_get_by_id_for_update_inactive_session_returns_it(

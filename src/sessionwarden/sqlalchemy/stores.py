@@ -127,6 +127,13 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
     async def update(self, user_session: SessionModelT) -> None:
         await self._db_session.flush()
 
+    async def get_by_id(self, session_id: UUID) -> SessionModelT | None:
+        result = await self._db_session.execute(
+            select(self._session_model).where(self._session_model.id == session_id)
+        )
+
+        return result.scalar_one_or_none()
+
     async def get_by_id_for_update(self, session_id: UUID) -> SessionModelT | None:
         # Locks last until the service commits or the request's cleanup rolls back
         result = await self._db_session.execute(

@@ -118,6 +118,9 @@ class FakeSessionStore:
     async def update(self, user_session: FakeUserSession) -> None:
         self.updated.append(user_session)
 
+    async def get_by_id(self, session_id: UUID) -> FakeUserSession | None:
+        return self.sessions.get(session_id)
+
     async def get_by_id_for_update(self, session_id: UUID) -> FakeUserSession | None:
         self.locked_ids.append(session_id)
         if self.on_lock is not None:

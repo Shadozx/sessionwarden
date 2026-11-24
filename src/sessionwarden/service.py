@@ -454,24 +454,15 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     async def revoke_session(self, user_key: KeyT, session_id: UUID) -> None:
         """Revoke one active session of the user; any other session is reported as not found."""
 
+        # Checked before the lock: the owner never changes and an inactive session stays so, so a
+        # request for another user's session or a finished one takes no lock on its row
+        self._check_revocable(await self._session_store.get_by_id(session_id), user_key, now=None)
+
         user_session = await self._session_store.get_by_id_for_update(session_id)
-        if user_session is None:
-            raise SessionNotFound
-
-        if self._session_store.user_key_of(user_session) != user_key:
-            logger.warning(
-                "user_session_permission_denied", user_id=user_key, session_id=str(session_id)
-            )
-
-            raise SessionNotFound
-
         # Read after the lock, so a request that waited for it sees the time it actually acts at
         now = self._now()
+        user_session = self._check_revocable(user_session, user_key, now=now)
         fields = session_fields(user_session)
-        if not is_session_active(
-            revoked_at=fields.revoked_at, expires_at=fields.expires_at, now=now
-        ):
-            raise SessionNotFound
 
         fields.revoked_at = now
         fields.revoked_reason = SessionRevocationReason.REVOKED_BY_USER
@@ -568,28 +559,19 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             logger.warning("refresh_token_rejected_invalid_signature", session_id=str(session_id))
             return None
 
-        user_session = await self._session_store.get_by_id_for_update(session_id)
-        if user_session is None:
-            logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
+        # Turned down before the lock when it can no longer be refreshed: a missing, revoked or
+        # expired session stays so, and locking it would let a stream of requests with one token
+        # queue on its row, each holding a database connection while it waits
+        if not self._is_refreshable(await self._session_store.get_by_id(session_id), session_id):
             return None
 
+        user_session = await self._session_store.get_by_id_for_update(session_id)
         # Read after the lock, so a request that waited for it sees the time it actually acts at
         now = self._now()
+        if user_session is None or not self._is_refreshable(user_session, session_id, now=now):
+            return None
+
         fields = session_fields(user_session)
-
-        if fields.revoked_at is not None:
-            logger.warning(
-                "refresh_token_used_on_revoked_session",
-                session_id=str(session_id),
-                revoked_reason=fields.revoked_reason,
-            )
-            return None
-
-        # The same boundary as rules.is_session_active, checked apart for its own log event
-        if fields.expires_at <= now:
-            logger.info("refresh_token_rejected_session_expired", session_id=str(session_id))
-            return None
-
         match = classify_refresh_secret(
             hash_refresh_secret(secret),
             current_hash=fields.refresh_token_hash,
@@ -637,6 +619,58 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             # Only its type: a traceback would carry, through the error being handled, the frames
             # of the failed call, with the password or refresh token in their locals.
             logger.error("transaction_rollback_failed", error_type=type(error).__name__)
+
+    def _check_revocable(
+        self, user_session: SessionT | None, user_key: KeyT, *, now: datetime | None
+    ) -> SessionT:
+        """The session when the user may revoke it; raises SessionNotFound otherwise."""
+
+        if user_session is None:
+            raise SessionNotFound
+
+        if self._session_store.user_key_of(user_session) != user_key:
+            logger.warning(
+                "user_session_permission_denied",
+                user_id=user_key,
+                session_id=str(session_fields(user_session).id),
+            )
+
+            raise SessionNotFound
+
+        fields = session_fields(user_session)
+        if not is_session_active(
+            revoked_at=fields.revoked_at,
+            expires_at=fields.expires_at,
+            now=now if now is not None else self._now(),
+        ):
+            raise SessionNotFound
+
+        return user_session
+
+    def _is_refreshable(
+        self, user_session: SessionT | None, session_id: UUID, *, now: datetime | None = None
+    ) -> bool:
+        """Whether the session can still be refreshed; logs the reason when it cannot."""
+
+        if user_session is None:
+            logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
+            return False
+
+        fields = session_fields(user_session)
+        if fields.revoked_at is not None:
+            logger.warning(
+                "refresh_token_used_on_revoked_session",
+                session_id=str(session_id),
+                revoked_reason=fields.revoked_reason,
+            )
+            return False
+
+        # The same boundary as rules.is_session_active, checked apart for its own log event
+        if fields.expires_at <= (now if now is not None else self._now()):
+            logger.info("refresh_token_rejected_session_expired", session_id=str(session_id))
+            return False
+
+        return True
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of

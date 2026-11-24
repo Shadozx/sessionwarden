@@ -105,6 +105,10 @@ class SessionStore(Protocol[SessionT, UserT_co, KeyT]):
 
     async def update(self, user_session: SessionT) -> None: ...
 
+    async def get_by_id(self, session_id: UUID) -> SessionT | None:
+        """Read the session without locking its row."""
+        ...
+
     async def get_by_id_for_update(self, session_id: UUID) -> SessionT | None:
         """Lock the session row and read it again, overwriting a session object already loaded."""
         ...

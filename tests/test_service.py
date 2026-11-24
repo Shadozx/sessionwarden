@@ -57,6 +57,8 @@ NAIVE_NOW = NOW.replace(tzinfo=None)
 NAIVE_CLOCK_PATTERN = f"^{re.escape('clock must return a timezone-aware datetime.')}$"
 ONE_DAY = timedelta(days=1)
 ONE_SECOND = timedelta(seconds=1)
+# The time once a lock a call waited for is granted; the call must act at it, not at NOW
+NOW_AFTER_LOCK = NOW + ONE_SECOND
 
 USER_KEY = 42
 EMAIL = "user@example.com"
@@ -159,6 +161,13 @@ def service(
         unit_of_work=unit_of_work,
         clock=lambda: clock.utc_now(),
     )
+
+
+def advance_clock_at_lock(session_store: FakeSessionStore, clock: FakeClock) -> None:
+    def advance(session_id: UUID) -> None:
+        clock.now = NOW_AFTER_LOCK
+
+    session_store.on_lock = advance
 
 
 def only_session(session_store: FakeSessionStore) -> FakeUserSession:
@@ -789,13 +798,11 @@ class TestRefresh:
         clock: FakeClock,
         active_session: FakeUserSession,
     ):
-        clock_reads_at_lock: list[int] = []
-        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+        advance_clock_at_lock(session_store, clock)
 
         await service.refresh(refresh_token_for(active_session))
 
-        assert clock_reads_at_lock == [0]
-        assert active_session.rotated_at == active_session.last_used_at == NOW
+        assert active_session.rotated_at == active_session.last_used_at == NOW_AFTER_LOCK
         assert session_store.locked_ids == [active_session.id]
 
     async def test_refresh_naive_clock_raises_value_error(
@@ -933,7 +940,8 @@ class TestRefresh:
                 "log_level": "warning",
             }
         ]
-        assert session_store.locked_ids == [unknown_session_id]
+        # A missing session is turned down before the lock
+        assert session_store.locked_ids == []
         assert unit_of_work.commits == 0
 
     @pytest.mark.parametrize(
@@ -968,6 +976,21 @@ class TestRefresh:
         assert active_session.revoked_reason == revoked_reason
         assert session_store.updated == []
         assert unit_of_work.commits == 0
+        # Turned down before the lock, so a stream of such calls cannot queue on the row
+        assert session_store.locked_ids == []
+
+    async def test_refresh_session_revoked_while_waiting_for_lock_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        active_session: FakeUserSession,
+    ):
+        session_store.on_lock = lambda session_id: revoke(active_session)
+
+        with pytest.raises(InvalidToken):
+            await service.refresh(refresh_token_for(active_session))
+
+        assert session_store.updated == []
 
     @pytest.mark.parametrize(
         "elapsed_since_expiration",
@@ -997,6 +1020,8 @@ class TestRefresh:
         assert active_session.revoked_at is None
         assert session_store.updated == []
         assert unit_of_work.commits == 0
+        # Turned down before the lock, so a stream of such calls cannot queue on the row
+        assert session_store.locked_ids == []
 
     @pytest.mark.parametrize("rotation_age", WITHIN_GRACE_AGES)
     async def test_refresh_previous_secret_in_grace_returns_current_successor(
@@ -1117,14 +1142,12 @@ class TestLogout:
         clock: FakeClock,
         active_session: FakeUserSession,
     ):
-        clock_reads_at_lock: list[int] = []
-        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+        advance_clock_at_lock(session_store, clock)
 
         with capture_logs() as logs:
             await service.logout(refresh_token_for(active_session))
 
-        assert clock_reads_at_lock == [0]
-        assert active_session.revoked_at == NOW
+        assert active_session.revoked_at == NOW_AFTER_LOCK
         assert active_session.revoked_reason == SessionRevocationReason.LOGOUT
         assert logs == [
             {
@@ -1821,13 +1844,11 @@ class TestRevokeSession:
         clock: FakeClock,
         active_session: FakeUserSession,
     ):
-        clock_reads_at_lock: list[int] = []
-        session_store.on_lock = lambda session_id: clock_reads_at_lock.append(clock.reads)
+        advance_clock_at_lock(session_store, clock)
 
         await service.revoke_session(USER_KEY, active_session.id)
 
-        assert clock_reads_at_lock == [0]
-        assert active_session.revoked_at == NOW
+        assert active_session.revoked_at == NOW_AFTER_LOCK
 
     async def test_revoke_session_unknown_id_raises_session_not_found(
         self,
@@ -1841,7 +1862,8 @@ class TestRevokeSession:
             with pytest.raises(SessionNotFound):
                 await service.revoke_session(USER_KEY, unknown_id)
 
-        assert session_store.locked_ids == [unknown_id]
+        # A missing session is turned down before the lock
+        assert session_store.locked_ids == []
         assert session_store.updated == []
         assert unit_of_work.commits == 0
         assert logs == []
@@ -1866,6 +1888,21 @@ class TestRevokeSession:
         assert session_store.updated == []
         assert unit_of_work.commits == 0
         assert logs == []
+        # Turned down before the lock, so a stream of such calls cannot queue on the row
+        assert session_store.locked_ids == []
+
+    async def test_revoke_session_revoked_while_waiting_for_lock_raises_session_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        active_session: FakeUserSession,
+    ):
+        session_store.on_lock = lambda session_id: revoke(active_session)
+
+        with pytest.raises(SessionNotFound):
+            await service.revoke_session(USER_KEY, active_session.id)
+
+        assert session_store.updated == []
 
     @pytest.mark.parametrize(
         "make_state", [pytest.param(keep_active, id="active"), *UNAVAILABLE_STATES]
@@ -1896,6 +1933,9 @@ class TestRevokeSession:
                 "log_level": "warning",
             }
         ]
+        # Another user's session is turned down before the lock, so its owner's calls never
+        # queue behind someone else's
+        assert session_store.locked_ids == []
 
 
 class TestRevokeOtherSessions:
