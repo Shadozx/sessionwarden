@@ -10,6 +10,7 @@ from typing import TypeVar
 import structlog
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from precis_i18n import get_profile
 
 from sessionwarden.errors import AuthServiceBusy
 
@@ -43,14 +44,30 @@ MAX_PASSWORD_LENGTH = 128
 # as it is: normalizing megabytes would hold up the event loop.
 MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION = 4096
 
+# What a non-ASCII space (a no-break or an ideographic one) becomes, as RFC 8265 OpaqueString
+# maps it: it looks the same, so a password copied with one is typed again with a plain space
+ASCII_SPACE = " "
+
 # Random for each hasher, so no known password matches the dummy hash
 DUMMY_PASSWORD_BYTES = 32
 
+# The RFC 8265 profile for passwords: which characters a password may hold, and its mapping
+_OPAQUE_STRING = get_profile("OpaqueString")
+
 
 def normalize_password(password: str) -> str:
-    """Canonical Unicode form of a password, used both to hash it and to verify it."""
+    """Canonical Unicode form of a password, used both to hash it and to verify it.
 
-    return unicodedata.normalize("NFC", password)
+    The mapping of RFC 8265 OpaqueString: non-ASCII spaces become the ASCII one, then NFC. Kept
+    apart from its character check, so normalizing never raises.
+    """
+
+    spaces_mapped = "".join(
+        ASCII_SPACE if unicodedata.category(character) == "Zs" else character
+        for character in password
+    )
+
+    return unicodedata.normalize("NFC", spaces_mapped)
 
 
 def password_length(password: str) -> int:
@@ -68,6 +85,46 @@ def password_length(password: str) -> int:
         return len(password)
 
     return len(normalize_password(password))
+
+
+def is_hashable_password(password: str) -> bool:
+    """Whether Argon2 can take the password at all: only a lone surrogate has no UTF-8 form.
+
+    The only character check a password being checked meets. The full rule of
+    has_invalid_password_characters follows the Unicode tables of the Python and precis-i18n
+    running, which may change between releases, and a stored password must not stop working
+    when they do.
+    """
+
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+
+    return True
+
+
+def has_invalid_password_characters(password: str) -> bool:
+    """Whether RFC 8265 OpaqueString turns the password down for a character it holds.
+
+    It turns down what a user could neither see nor type again: control characters, invisible
+    ones (zero-width spaces, byte order mark, direction overrides), lone surrogates, private use
+    and unassigned code points, noncharacters. Joiners pass only where a script needs them.
+
+    Only for a password being set; a password being checked meets is_hashable_password instead.
+    An empty password holds no such character; its length is the length check's matter.
+    Checked once the length is within MAX_PASSWORD_LENGTH, so it never scans a long string.
+    """
+
+    if not password:
+        return False
+
+    try:
+        _OPAQUE_STRING.enforce(password)
+    except UnicodeEncodeError:
+        return True
+
+    return False
 
 
 class Argon2Hasher:

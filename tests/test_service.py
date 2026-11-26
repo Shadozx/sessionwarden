@@ -17,6 +17,7 @@ from sessionwarden.errors import (
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordInvalidCharacters,
     PasswordTooLong,
     PasswordTooShort,
     SessionNotFound,
@@ -69,6 +70,23 @@ REHASHED_PASSWORD = "rehashed-password"
 CHANGED_HASH = "changed-password-hash"
 USER_AGENT = "unit-test-agent"
 PENDING_COUNT = 22
+
+# A lone surrogate has no UTF-8 form, so Argon2 cannot take this password at all
+UNHASHABLE_PASSWORD = "correct\ud800password"
+# Passwords a new one may not be, each within the length limits, yet Argon2 can take them:
+# control characters, which no keyboard types into a password field, and characters that show
+# nothing. A stored password may still hold one, set while the rule allowed it.
+HASHABLE_INVALID_CHARACTER_PASSWORDS = [
+    pytest.param("correct\x00password", id="nul"),
+    pytest.param("correct\tpassword", id="tab"),
+    pytest.param("correct\x1bpassword", id="escape"),
+    pytest.param("correct\u200bpassword", id="zero_width_space"),
+    pytest.param("correct\u3164password", id="hangul_filler"),
+]
+INVALID_CHARACTER_PASSWORDS = [
+    *HASHABLE_INVALID_CHARACTER_PASSWORDS,
+    pytest.param(UNHASHABLE_PASSWORD, id="lone_surrogate"),
+]
 
 LONE_SURROGATE_EMAIL = "us\ud800er@example.com"
 # Addresses no user can have; with the first two the database could not even be queried
@@ -348,16 +366,26 @@ class TestAuthenticate:
 
         assert password_hasher.verify_calls == [(longest_password, STORED_HASH)]
 
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param("p" * (MAX_PASSWORD_LENGTH + 1), id="plain"),
+            # Turned down for its length before it is encoded, so a huge string is never
+            # copied into bytes
+            pytest.param("p" * MAX_PASSWORD_LENGTH + "\ud800", id="unhashable"),
+        ],
+    )
     async def test_authenticate_password_longer_than_max_raises_invalid_credentials(
         self,
         service: AuthService[FakeUser, FakeUserSession, int],
         password_hasher: FakePasswordHasher,
         session_store: FakeSessionStore,
         unit_of_work: FakeUnitOfWork,
+        password: str,
     ):
         with capture_logs() as logs:
             with pytest.raises(InvalidCredentials):
-                await service.authenticate(EMAIL, "p" * (MAX_PASSWORD_LENGTH + 1), user_agent=None)
+                await service.authenticate(EMAIL, password, user_agent=None)
 
         assert logs == [
             {
@@ -402,6 +430,48 @@ class TestAuthenticate:
                 )
 
         assert logs == [UNSUPPORTED_EMAIL_LOG]
+
+    @pytest.mark.parametrize(
+        "email",
+        [pytest.param(EMAIL, id="known_email"), pytest.param(f"other-{EMAIL}", id="unknown_email")],
+    )
+    async def test_authenticate_unhashable_password_raises_invalid_credentials(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        unit_of_work: FakeUnitOfWork,
+        email: str,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(InvalidCredentials):
+                await service.authenticate(email, UNHASHABLE_PASSWORD, user_agent=None)
+
+        assert logs == [
+            {
+                "event": "user_authenticate_rejected_password_unencodable",
+                "email_fingerprint": fingerprint_email(email, key=CONFIG.email_fingerprint_key),
+                "log_level": "warning",
+            }
+        ]
+        # Neither check is reached, not even the dummy one, which would fail on it
+        assert password_hasher.verify_calls == []
+        assert password_hasher.verify_dummy_calls == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("password", HASHABLE_INVALID_CHARACTER_PASSWORDS)
+    async def test_authenticate_stored_password_with_invalid_characters_returns_tokens(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        session_store: FakeSessionStore,
+        password: str,
+    ):
+        # Not something a new password may hold, yet Argon2 decides: the rule may have been
+        # narrowed since this password was set
+        await service.authenticate(EMAIL, password, user_agent=None)
+
+        assert password_hasher.verify_calls == [(password, STORED_HASH)]
+        assert only_session(session_store).owner_key == USER_KEY
 
     async def test_authenticate_mixed_case_email_finds_user(
         self,
@@ -1667,6 +1737,61 @@ class TestChangePassword:
         assert password_hasher.verify_calls == []
         assert unit_of_work.commits == 0
 
+    async def test_change_password_unhashable_current_password_raises_current_password_incorrect(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        unit_of_work: FakeUnitOfWork,
+    ):
+        with capture_logs() as logs:
+            with pytest.raises(CurrentPasswordIncorrect):
+                await service.change_password(
+                    USER_KEY, current_password=UNHASHABLE_PASSWORD, new_password=NEW_PASSWORD
+                )
+
+        assert logs == [
+            {"event": "password_update_failed", "user_id": USER_KEY, "log_level": "warning"}
+        ]
+        assert password_hasher.verify_calls == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize("current_password", HASHABLE_INVALID_CHARACTER_PASSWORDS)
+    async def test_change_password_stored_current_password_with_invalid_characters_sets_new_hash(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user: FakeUser,
+        current_password: str,
+    ):
+        # Argon2 decides, as at login: the rule may have been narrowed since it was set
+        await service.change_password(
+            USER_KEY, current_password=current_password, new_password=NEW_PASSWORD
+        )
+
+        assert password_hasher.verify_calls == [(current_password, STORED_HASH)]
+        assert user.hashed_password == NEW_HASH
+
+    @pytest.mark.parametrize("new_password", INVALID_CHARACTER_PASSWORDS)
+    async def test_change_password_new_password_with_invalid_characters_raises_password_invalid_characters(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        new_password: str,
+    ):
+        with pytest.raises(PasswordInvalidCharacters):
+            await service.change_password(
+                USER_KEY, current_password=PASSWORD, new_password=new_password
+            )
+
+        assert password_hasher.verify_calls == []
+        assert password_hasher.hash_calls == []
+        assert user.hashed_password == STORED_HASH
+        assert user_store.locked_keys == []
+        assert unit_of_work.commits == 0
+
 
 def revoke(user_session: FakeUserSession) -> None:
     user_session.revoked_at = NOW - ONE_SECOND
@@ -2265,6 +2390,18 @@ class TestHashNewPassword:
             await service.hash_new_password(password)
 
         assert getattr(exc_info.value, limit_name) == limit
+        assert password_hasher.hash_calls == []
+
+    @pytest.mark.parametrize("password", INVALID_CHARACTER_PASSWORDS)
+    async def test_hash_new_password_with_invalid_characters_raises_password_invalid_characters(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        password_hasher: FakePasswordHasher,
+        password: str,
+    ):
+        with pytest.raises(PasswordInvalidCharacters):
+            await service.hash_new_password(password)
+
         assert password_hasher.hash_calls == []
 
     async def test_hash_new_password_full_hash_queue_raises_auth_service_busy(

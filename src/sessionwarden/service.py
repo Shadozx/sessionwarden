@@ -19,12 +19,18 @@ from sessionwarden.errors import (
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordInvalidCharacters,
     PasswordTooLong,
     PasswordTooShort,
     SessionNotFound,
     UserNotFound,
 )
-from sessionwarden.passwords import MAX_PASSWORD_LENGTH, password_length
+from sessionwarden.passwords import (
+    MAX_PASSWORD_LENGTH,
+    has_invalid_password_characters,
+    is_hashable_password,
+    password_length,
+)
 from sessionwarden.protocols import (
     USER_AGENT_MAX_LENGTH,
     KeyT,
@@ -166,6 +172,16 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         if password_length(password) > MAX_PASSWORD_LENGTH:
             logger.warning(
                 "user_authenticate_rejected_password_too_long",
+                email_fingerprint=self._email_fingerprint(email),
+            )
+
+            raise InvalidCredentials
+
+        # Nor one Argon2 cannot take. Any other character goes on to Argon2: the rule for a new
+        # password may have changed since this one was set.
+        if not is_hashable_password(password):
+            logger.warning(
+                "user_authenticate_rejected_password_unencodable",
                 email_fingerprint=self._email_fingerprint(email),
             )
 
@@ -375,10 +391,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     ) -> None:
         """Set a new password and revoke every session of the user, the current one included."""
 
-        self._check_new_password_length(new_password)
+        self._check_new_password(new_password)
 
-        # No password this long can have been set, so it is wrong without asking Argon2
-        if password_length(current_password) > MAX_PASSWORD_LENGTH:
+        # No password this long can have been set, and Argon2 cannot take one it has no UTF-8
+        # form for, so either is wrong without asking Argon2
+        if password_length(current_password) > MAX_PASSWORD_LENGTH or not is_hashable_password(
+            current_password
+        ):
             logger.warning("password_update_failed", user_id=user_key)
 
             raise CurrentPasswordIncorrect
@@ -508,11 +527,11 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     async def hash_new_password(self, password: str) -> str:
         """Hash a password being set, once it fits the length limits; for registration.
 
-        Raises PasswordTooShort or PasswordTooLong, so a new account meets the same policy as a
-        password change.
+        Raises PasswordTooShort, PasswordTooLong or PasswordInvalidCharacters, so a new account
+        meets the same policy as a password change.
         """
 
-        self._check_new_password_length(password)
+        self._check_new_password(password)
 
         return await self._password_hasher.hash(password)
 
@@ -583,12 +602,14 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return ResolvedRefreshToken(user_session=user_session, match=match, now=now)
 
-    def _check_new_password_length(self, password: str) -> None:
+    def _check_new_password(self, password: str) -> None:
         length = password_length(password)
         if length < self._config.min_password_length:
             raise PasswordTooShort(self._config.min_password_length)
         if length > MAX_PASSWORD_LENGTH:
             raise PasswordTooLong(MAX_PASSWORD_LENGTH)
+        if has_invalid_password_characters(password):
+            raise PasswordInvalidCharacters
 
     @staticmethod
     def _session_id_from_claim(session_claim: object) -> UUID | None:

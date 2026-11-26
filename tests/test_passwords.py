@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from argon2 import Parameters, PasswordHasher, extract_parameters, profiles
 from argon2.low_level import ARGON2_VERSION
+from precis_i18n import get_profile
 from pytest_mock import MockerFixture
 from structlog.contextvars import bound_contextvars, merge_contextvars
 from structlog.testing import capture_logs
@@ -26,6 +27,8 @@ from sessionwarden.passwords import (
     MAX_PASSWORD_LENGTH,
     MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION,
     Argon2Hasher,
+    has_invalid_password_characters,
+    is_hashable_password,
     normalize_password,
     password_length,
 )
@@ -65,6 +68,18 @@ DAMAGED_ARGON2_PASSWORD_HASH = (
 )
 INVALID_HASH_LOG = {"event": "password_hash_invalid", "log_level": "error"}
 REQUEST_ID = "test-request-id"
+
+# The first unassigned code point of the Python running, found rather than written down:
+# a code point written here could be assigned by a later Unicode version
+UNASSIGNED_CHARACTER = next(
+    chr(code_point)
+    for code_point in range(0x10000, 0x110000)
+    if unicodedata.category(chr(code_point)) == "Cn"
+)
+# "I want" in Persian: the zero-width non-joiner is part of how the word is written, and Persian
+# keyboards have a key for it
+PERSIAN_WORD_WITH_NON_JOINER = "می\u200cخواهم"
+SPACED_PASSWORD = "correct horse battery staple"
 
 # "é" as one code point and as "e" followed by a combining acute accent
 COMPOSED_PASSWORD = "passéword"
@@ -150,6 +165,107 @@ class TestNormalizePassword:
 
     def test_normalize_password_returns_nfc_form(self):
         assert unicodedata.is_normalized("NFC", normalize_password(DECOMPOSED_PASSWORD))
+
+    @pytest.mark.parametrize(
+        "space",
+        [
+            pytest.param("\u00a0", id="no_break_space"),
+            pytest.param("\u3000", id="ideographic_space"),
+            pytest.param("\u2003", id="em_space"),
+        ],
+    )
+    def test_normalize_password_non_ascii_space_returns_ascii_space(self, space: str):
+        assert normalize_password(SPACED_PASSWORD.replace(" ", space)) == SPACED_PASSWORD
+
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param(DECOMPOSED_PASSWORD, id="decomposed"),
+            pytest.param("test\u00a0password", id="no_break_space"),
+            pytest.param(PERSIAN_WORD_WITH_NON_JOINER, id="non_joiner"),
+        ],
+    )
+    def test_normalize_password_allowed_password_returns_opaque_string_form(self, password: str):
+        # The hash is made from this form, so it must be the one RFC 8265 defines
+        assert normalize_password(password) == get_profile("OpaqueString").enforce(password)
+
+
+class TestIsHashablePassword:
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param(TEST_PASSWORD, id="ascii"),
+            pytest.param("password-\U0001f512", id="emoji"),
+            # Not allowed in a new password, yet Argon2 takes them
+            pytest.param("test\x00password", id="nul"),
+            pytest.param("test​password", id="zero_width_space"),
+            pytest.param(f"test{UNASSIGNED_CHARACTER}password", id="unassigned"),
+            pytest.param("", id="empty"),
+        ],
+    )
+    def test_is_hashable_password_encodable_password_returns_true(self, password: str):
+        assert is_hashable_password(password) is True
+
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param("test\ud800password", id="high_surrogate"),
+            pytest.param("test\udfffpassword", id="low_surrogate"),
+        ],
+    )
+    def test_is_hashable_password_lone_surrogate_returns_false(self, password: str):
+        assert is_hashable_password(password) is False
+
+
+class TestHasInvalidPasswordCharacters:
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param(TEST_PASSWORD, id="ascii"),
+            pytest.param(SPACED_PASSWORD, id="spaces"),
+            pytest.param("правильний-кінь-батарея", id="cyrillic"),
+            pytest.param("password-\U0001f512", id="emoji"),
+            # Mapped to the ASCII space rather than turned down
+            pytest.param("test\u00a0password", id="no_break_space"),
+            pytest.param("test\u3000password", id="ideographic_space"),
+            pytest.param(PERSIAN_WORD_WITH_NON_JOINER, id="non_joiner_where_a_script_needs_it"),
+            # A Braille cell, typed on a Braille keyboard
+            pytest.param("test\u2800password", id="braille_pattern_blank"),
+            pytest.param("", id="empty"),
+        ],
+    )
+    def test_has_invalid_password_characters_allowed_characters_returns_false(self, password: str):
+        assert has_invalid_password_characters(password) is False
+
+    @pytest.mark.parametrize(
+        "password",
+        [
+            pytest.param("test\x00password", id="nul"),
+            pytest.param("test\tpassword", id="tab"),
+            pytest.param("test\npassword", id="newline"),
+            pytest.param("test\x1bpassword", id="escape"),
+            pytest.param("test\x7fpassword", id="delete"),
+            pytest.param("test\x85password", id="c1_control"),
+            pytest.param("test\ud800password", id="lone_surrogate"),
+            pytest.param("test\u200bpassword", id="zero_width_space"),
+            pytest.param("test\u200dpassword", id="joiner_where_no_script_needs_it"),
+            pytest.param("test\ufeffpassword", id="byte_order_mark"),
+            pytest.param("test\u202epassword", id="right_to_left_override"),
+            pytest.param("test\u2028password", id="line_separator"),
+            pytest.param("test\u2029password", id="paragraph_separator"),
+            pytest.param("test\u3164password", id="hangul_filler"),
+            pytest.param("test\u034fpassword", id="combining_grapheme_joiner"),
+            pytest.param("test\ufe0fpassword", id="variation_selector"),
+            pytest.param("test\U000e0100password", id="supplementary_variation_selector"),
+            pytest.param("test\ue000password", id="private_use"),
+            pytest.param("test\ufdd0password", id="noncharacter_block"),
+            pytest.param("test\ufffepassword", id="noncharacter_plane_end"),
+            pytest.param("test\U0010ffffpassword", id="noncharacter_last_plane_end"),
+            pytest.param(f"test{UNASSIGNED_CHARACTER}password", id="unassigned"),
+        ],
+    )
+    def test_has_invalid_password_characters_invalid_character_returns_true(self, password: str):
+        assert has_invalid_password_characters(password) is True
 
 
 class TestPasswordLength:

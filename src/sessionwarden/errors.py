@@ -29,6 +29,13 @@ class PasswordTooLong(AuthError):
         super().__init__(f"Password must be at most {max_length} characters")
 
 
+class PasswordInvalidCharacters(AuthError):
+    """A new password holds a character its owner could not see or type again."""
+
+    def __init__(self) -> None:
+        super().__init__("Password contains invalid characters")
+
+
 class InvalidToken(AuthError):
     """A refresh or access token is rejected; the reason is logged, never exposed."""
 

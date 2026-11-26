@@ -14,6 +14,7 @@ from sessionwarden.errors import (
     EmailAlreadyRegistered,
     InvalidCredentials,
     InvalidToken,
+    PasswordInvalidCharacters,
     PasswordTooLong,
     PasswordTooShort,
     SessionNotFound,
@@ -22,6 +23,8 @@ from sessionwarden.errors import (
 from sessionwarden.passwords import (
     MAX_PASSWORD_LENGTH,
     Argon2Hasher,
+    has_invalid_password_characters,
+    is_hashable_password,
     normalize_password,
     password_length,
 )
@@ -40,6 +43,7 @@ __all__ = [
     "EmailAlreadyRegistered",
     "InvalidCredentials",
     "InvalidToken",
+    "PasswordInvalidCharacters",
     "PasswordTooLong",
     "PasswordTooShort",
     "SessionNotFound",
@@ -48,6 +52,8 @@ __all__ = [
     "TokenPair",
     "UserNotFound",
     "fingerprint_email",
+    "has_invalid_password_characters",
+    "is_hashable_password",
     "is_supported_email",
     "normalize_email",
     "normalize_password",
