@@ -93,6 +93,8 @@ LONE_SURROGATE_EMAIL = "us\ud800er@example.com"
 UNSUPPORTED_EMAILS = [
     pytest.param("us\x00er@example.com", id="nul"),
     pytest.param(LONE_SURROGATE_EMAIL, id="lone_surrogate"),
+    # Shown the same as EMAIL, yet another string
+    pytest.param("us​er@example.com", id="zero_width_space"),
     # The Kelvin sign, which lower-casing would turn into the ASCII "k" of kate@example.com
     pytest.param("Kate@example.com", id="kelvin_sign"),
 ]
@@ -782,9 +784,30 @@ class TestAuthenticate:
 
 class TestEnsureEmailAvailable:
     async def test_ensure_email_available_free_email_raises_nothing(
-        self, service: AuthService[FakeUser, FakeUserSession, int]
+        self, service: AuthService[FakeUser, FakeUserSession, int], user_store: FakeUserStore
     ):
         await service.ensure_email_available(f"other-{EMAIL}")
+
+        assert user_store.email_lookups == [f"other-{EMAIL}"]
+
+    async def test_ensure_email_available_padded_mixed_case_email_looks_up_normalized_email(
+        self, service: AuthService[FakeUser, FakeUserSession, int], user_store: FakeUserStore
+    ):
+        await service.ensure_email_available(f"  Other-{EMAIL.title()} ")
+
+        assert user_store.email_lookups == [f"other-{EMAIL}"]
+
+    @pytest.mark.parametrize("email", UNSUPPORTED_EMAILS)
+    async def test_ensure_email_available_unsupported_email_raises_value_error(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        user_store: FakeUserStore,
+        email: str,
+    ):
+        with pytest.raises(ValueError, match=r"^email is not a supported address\.$"):
+            await service.ensure_email_available(email)
+
+        assert user_store.email_lookups == []
 
     @pytest.mark.parametrize(
         "email",

@@ -52,6 +52,7 @@ class FakeUserStore:
     def __init__(self, users: Iterable[FakeUser] = ()):
         self.users = {user.pk: user for user in users}
         self.locked_keys: list[int] = []
+        self.email_lookups: list[str] = []
         self.updated: list[FakeUser] = []
         # Runs just before a locked read returns, as another request that changed or deleted
         # the user while this one waited for the lock
@@ -64,6 +65,8 @@ class FakeUserStore:
         return self.users.get(key)
 
     async def get_by_email(self, email: str) -> FakeUser | None:
+        self.email_lookups.append(email)
+
         return next((user for user in self.users.values() if user.email == email), None)
 
     async def get_by_key_for_update(self, key: int) -> FakeUser | None:

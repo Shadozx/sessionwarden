@@ -536,9 +536,19 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         return await self._password_hasher.hash(password)
 
     async def ensure_email_available(self, email: str) -> None:
-        """Raise EmailAlreadyRegistered if the email belongs to a user; for registration."""
+        """Raise EmailAlreadyRegistered if the email belongs to a user; for registration.
 
-        if await self._user_store.get_by_email(normalize_email(email)) is not None:
+        An address is_supported_email turns down raises ValueError: it could be registered but
+        never used to sign in, and one that only looks like a stored address, with an invisible
+        character in it, would pass as free. The registration schema should have turned it down.
+        """
+
+        email = normalize_email(email)
+        # The address stays out of the message, which ends up in tracebacks
+        if not is_supported_email(email):
+            raise ValueError("email is not a supported address.")
+
+        if await self._user_store.get_by_email(email) is not None:
             raise EmailAlreadyRegistered
 
     async def _start_session(

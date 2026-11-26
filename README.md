@@ -203,7 +203,9 @@ Registration stays in the application, since it creates the application's own ro
 two things from the library: `await auth.ensure_email_available(email)` and
 `await auth.hash_new_password(password)`. The second checks the same length limits as a
 password change and raises `PasswordTooShort` or `PasswordTooLong`; calling
-`password_hasher.hash` directly would skip them.
+`password_hasher.hash` directly would skip them. The registration schema turns down an
+address `is_supported_email` does not accept: no one could sign in with it, and
+`ensure_email_available` raises `ValueError` for it rather than answering.
 
 ### Other ways of signing in
 
