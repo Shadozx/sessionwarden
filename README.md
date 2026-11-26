@@ -71,8 +71,30 @@ requires neither `id` nor `user_id` as names. Migrations stay with the applicati
 columns the mixins add are listed under [Schema](#schema).
 
 `UserSessionMixin` declares `__table_args__` for its check constraint. A session model that
-declares its own `__table_args__` replaces it and loses the check, so the index on the
-foreign key goes on the column itself, with `index=True`.
+declares its own `__table_args__` replaces it and loses the check, so it lists the check
+again; `build_auth_service` refuses to start without it:
+
+```python
+from sessionwarden.sqlalchemy import revoked_reason_check
+
+
+class UserSession(Base, UserSessionMixin):
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        Index("ix_user_sessions_user_id_expires_at", "user_id", "expires_at"),
+        revoked_reason_check(),
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+```
+
+Without `__table_args__` of its own, the index on the foreign key goes on the column itself,
+with `index=True`, as above.
+
+`__table_args__` from several mixins are not merged: only the first in the class's method
+resolution order applies. A session model built on another mixin that declares
+`__table_args__` declares its own and lists everything there, `revoked_reason_check()`
+included.
 
 ### Configuration, once at startup
 

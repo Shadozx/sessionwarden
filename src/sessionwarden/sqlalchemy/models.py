@@ -26,6 +26,17 @@ REVOKED_REASON_CHECK_NAME = "check_user_session_revoked_reason_matches_revoked_a
 REVOKED_REASON_CHECK_SQL = "(revoked_at IS NULL) = (revoked_reason IS NULL)"
 
 
+def revoked_reason_check() -> CheckConstraint:
+    """The check of UserSessionMixin, for a session model that declares __table_args__ itself.
+
+    Such a model replaces the mixin's __table_args__ and with it the check, which
+    build_auth_service then refuses to start without. A new object on every call: a constraint
+    belongs to the one table it is attached to.
+    """
+
+    return CheckConstraint(REVOKED_REASON_CHECK_SQL, name=REVOKED_REASON_CHECK_NAME)
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -95,8 +106,8 @@ class UserSessionMixin:
     )
 
     # A function rather than a tuple: each model needs a constraint object of its own. An
-    # application that declares __table_args__ of its own replaces this one and drops the
-    # check, so its index goes on the foreign key with index=True instead.
+    # application that declares __table_args__ of its own replaces this one, so it lists
+    # revoked_reason_check() there itself.
     @declared_attr.directive
     def __table_args__(cls) -> tuple[Any, ...]:
-        return (CheckConstraint(REVOKED_REASON_CHECK_SQL, name=REVOKED_REASON_CHECK_NAME),)
+        return (revoked_reason_check(),)

@@ -1,5 +1,6 @@
 import pytest
 
+from sessionwarden.sqlalchemy import revoked_reason_check
 from tests.sqlalchemy.models import IntKeyUser, UuidKeyUser
 
 USER_MODELS = [
@@ -45,3 +46,9 @@ class TestUserAuthMixin:
         ):
             with pytest.raises(ValueError, match="^Email is required$"):
                 user_model(email="")
+
+
+class TestRevokedReasonCheck:
+    def test_revoked_reason_check_returns_new_constraint_on_every_call(self):
+        # A constraint belongs to the one table it is attached to, so models cannot share one
+        assert revoked_reason_check() is not revoked_reason_check()

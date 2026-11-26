@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from sqlalchemy import CheckConstraint, ForeignKey, Index, select, text
+from sqlalchemy import ForeignKey, Index, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -12,9 +12,13 @@ import sessionwarden.sqlalchemy.build as build_module
 from sessionwarden.config import AuthConfig
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.passwords import Argon2Hasher
-from sessionwarden.sqlalchemy import UserAuthMixin, UserSessionMixin, build_auth_service
+from sessionwarden.sqlalchemy import (
+    UserAuthMixin,
+    UserSessionMixin,
+    build_auth_service,
+    revoked_reason_check,
+)
 from sessionwarden.sqlalchemy.build import ModelNames, inspect_models
-from sessionwarden.sqlalchemy.models import REVOKED_REASON_CHECK_NAME, REVOKED_REASON_CHECK_SQL
 from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession, UuidKeyUser, UuidKeyUserSession
 
 CONFIG = AuthConfig(
@@ -90,7 +94,7 @@ class SessionWithOwnTableArgs(BrokenBase, UserSessionMixin):
 def table_args_with(index: Index) -> tuple[Any, ...]:
     """An application's own __table_args__: its index plus a copy of the mixin's check."""
 
-    return (index, CheckConstraint(REVOKED_REASON_CHECK_SQL, name=REVOKED_REASON_CHECK_NAME))
+    return (index, revoked_reason_check())
 
 
 class SessionWithExpressionIndexOnly(BrokenBase, UserSessionMixin):
