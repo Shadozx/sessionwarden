@@ -62,19 +62,20 @@ ServiceT = TypeVar("ServiceT", bound="AuthService[Any, Any, Any]")
 
 
 def _storable_user_agent(user_agent: str | None) -> str | None:
-    """The user agent as a session stores it: text Postgres can hold, within the column size.
+    """The user agent as a session stores it: as the client sent it, or not at all.
 
-    It is the client's text, so it is kept approximately rather than failing the login: NUL,
-    which Postgres text cannot hold, is dropped, and a lone surrogate, which UTF-8 cannot
-    encode, becomes "?". Cleaned before it is cut, so no character is lost to the cleaning.
+    Cut to the column size first, so a header of any size costs the same. What is left must be
+    printable ASCII, as RFC 9110 has it and browsers send it. A control character, an invisible
+    one or one Postgres cannot hold comes from a script or a broken proxy, and a cleaned copy
+    would show the user text the client never sent; the login goes on without a user agent.
     """
 
     if user_agent is None:
         return None
 
-    storable = user_agent.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+    cut = user_agent[:USER_AGENT_MAX_LENGTH]
 
-    return storable[:USER_AGENT_MAX_LENGTH]
+    return cut if cut.isascii() and cut.isprintable() else None
 
 
 def _rolls_back_on_error(
@@ -559,12 +560,17 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         await self._session_store.delete_expired_sessions(user_key, now)
 
+        stored_user_agent = _storable_user_agent(user_agent)
+        if user_agent is not None and stored_user_agent is None:
+            # The header itself stays out of the log: it is the client's text
+            logger.warning("user_session_user_agent_discarded", user_id=user_key)
+
         session_id = uuid4()
         secret = self._codec.derive_refresh_secret(session_id, INITIAL_REFRESH_GENERATION)
         user_session = await self._session_store.create(
             session_id=session_id,
             user_key=user_key,
-            user_agent=_storable_user_agent(user_agent),
+            user_agent=stored_user_agent,
             refresh_generation=INITIAL_REFRESH_GENERATION,
             refresh_token_hash=hash_refresh_secret(secret),
             created_at=now,

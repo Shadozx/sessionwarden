@@ -69,6 +69,15 @@ STORED_HASH = "stored-password-hash"
 REHASHED_PASSWORD = "rehashed-password"
 CHANGED_HASH = "changed-password-hash"
 USER_AGENT = "unit-test-agent"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+USER_AGENT_DISCARDED_LOG = {
+    "event": "user_session_user_agent_discarded",
+    "user_id": USER_KEY,
+    "log_level": "warning",
+}
 PENDING_COUNT = 22
 
 # A lone surrogate has no UTF-8 form, so Argon2 cannot take this password at all
@@ -254,35 +263,73 @@ class TestStartSession:
         assert only_session(session_store).user_agent == truncated_user_agent
 
     @pytest.mark.parametrize(
-        ("user_agent", "stored_user_agent"),
+        "user_agent",
         [
-            pytest.param("unit\x00agent", "unitagent", id="nul"),
-            pytest.param("unit\ud800agent", "unit?agent", id="lone_surrogate"),
+            pytest.param(BROWSER_USER_AGENT, id="browser"),
+            pytest.param("curl/8.11.1", id="curl"),
+            pytest.param(" !~", id="printable_ascii_bounds"),
         ],
     )
-    async def test_start_session_unstorable_user_agent_sets_cleaned_value(
+    async def test_start_session_printable_ascii_user_agent_sets_it_unchanged(
         self,
         service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         user: FakeUser,
         user_agent: str,
-        stored_user_agent: str,
     ):
-        await service.start_session(user, user_agent=user_agent)
+        with capture_logs() as logs:
+            await service.start_session(user, user_agent=user_agent)
 
-        assert only_session(session_store).user_agent == stored_user_agent
+        assert only_session(session_store).user_agent == user_agent
+        assert logs == []
 
-    async def test_start_session_long_user_agent_with_nul_sets_value_cleaned_before_cut(
+    @pytest.mark.parametrize(
+        "user_agent",
+        [
+            pytest.param("unit\x00agent", id="nul"),
+            pytest.param("unit\tagent", id="tab"),
+            pytest.param("unit\nagent", id="newline"),
+            pytest.param("unit\x1b[31magent", id="escape_sequence"),
+            pytest.param("unit\x7fagent", id="delete"),
+            pytest.param("unit\x85agent", id="c1_control"),
+            pytest.param("unit\ud800agent", id="lone_surrogate"),
+            pytest.param("unit​agent", id="zero_width_space"),
+            pytest.param("unit‮agent", id="right_to_left_override"),
+            pytest.param("unit﻿agent", id="byte_order_mark"),
+            pytest.param("unit agent", id="no_break_space"),
+            pytest.param("unit-агент", id="cyrillic"),
+            pytest.param("unit-é", id="latin_accent"),
+            pytest.param("unit-\U0001f4f1", id="emoji"),
+        ],
+    )
+    async def test_start_session_not_printable_ascii_user_agent_sets_none(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        user: FakeUser,
+        user_agent: str,
+    ):
+        with capture_logs() as logs:
+            await service.start_session(user, user_agent=user_agent)
+
+        assert only_session(session_store).user_agent is None
+        assert logs == [USER_AGENT_DISCARDED_LOG]
+
+    async def test_start_session_long_user_agent_with_nul_past_cut_sets_truncated_value(
         self,
         service: AuthService[FakeUser, FakeUserSession, int],
         session_store: FakeSessionStore,
         user: FakeUser,
     ):
+        # Cut before it is checked: what is past the column size is never stored, so it does
+        # not matter what it holds
         longest_user_agent = "a" * USER_AGENT_MAX_LENGTH
 
-        await service.start_session(user, user_agent=f"\x00{longest_user_agent}")
+        with capture_logs() as logs:
+            await service.start_session(user, user_agent=f"{longest_user_agent}\x00")
 
         assert only_session(session_store).user_agent == longest_user_agent
+        assert logs == []
 
     async def test_start_session_deletes_only_sessions_expired_before_now(
         self,
