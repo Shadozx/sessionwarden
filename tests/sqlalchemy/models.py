@@ -1,11 +1,11 @@
 """Two application shapes the SQLAlchemy layer must serve alike.
 
-The first mirrors the source: an integer key named id and a session link named user_id. The
-second uses a UUID key named pk and a link named owner_pk, both stored in columns named
-account_id, so the tests show the library relies on neither the names nor the type, and that
-it uses attribute names where they differ from column names. Its session model declares
-__table_args__ of its own, with an index that starts with the owner column and the mixin's
-check listed again. Each shape has a metadata of its own.
+The first mirrors the application the library was extracted from: an integer key named id and
+a session link named user_id. The second uses a UUID key named pk and a link named owner_pk,
+both stored in columns named account_id, so the tests show the library relies on neither the
+names nor the type, and that it uses attribute names where they differ from column names. Its
+session model declares __table_args__ of its own, with an index that starts with the owner
+column and the mixin's check listed again. Each shape has a metadata of its own.
 """
 
 import uuid

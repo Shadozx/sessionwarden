@@ -1881,7 +1881,8 @@ def keep_active(user_session: FakeUserSession) -> None:
 
 
 SESSION_PAGE_LIMIT = 2
-# The same as the Query(le=500) of the source, so its responses stay the same
+# The same as the Query(le=500) of the endpoints the service was extracted from, so their
+# responses stay the same
 EXPECTED_MAX_SESSION_PAGE_LIMIT = 500
 
 

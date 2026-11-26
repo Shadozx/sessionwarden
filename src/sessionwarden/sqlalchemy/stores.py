@@ -1,7 +1,7 @@
 """The storage behind AuthService, on the application's AsyncSession and its own models.
 
-The stores implement the protocols of sessionwarden.protocols with the SQL the source ran
-before the extraction. They take the attribute names of the user key and of the session's
+The stores implement the protocols of sessionwarden.protocols with the SQL the library was
+extracted with. They take the attribute names of the user key and of the session's
 link to it, so they rely on no particular names. The application never builds them itself:
 build_auth_service does.
 """

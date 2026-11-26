@@ -2,9 +2,9 @@
 
 The user key is named pk and the session's link to it owner_key, not id and user_id, so the
 tests show the service relies on no particular names. The stores copy the semantics of the SQL
-behind them in the source: a session expiring exactly now is no longer active but not yet
-deleted, active sessions are listed most recently used first, and the "for update" reads return
-the stored object itself, as populate_existing does. Locks and real transactions are tested on
+the library was extracted with: a session expiring exactly now is no longer active but not
+yet deleted, active sessions are listed most recently used first, and the "for update" reads
+return the stored object itself, as populate_existing does. Locks and real transactions are tested on
 Postgres, not here.
 """
 
