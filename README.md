@@ -36,9 +36,7 @@ The SQLAlchemy integration is imported from `sessionwarden.sqlalchemy`, so impor
 
 ## Usage
 
-This is the target shape of the API, written before the service and the SQLAlchemy layer are
-finished: they are built to make this example work. The example is a FastAPI application, but
-nothing in the library depends on FastAPI.
+The example is a FastAPI application, but nothing in the library depends on FastAPI.
 
 The library has two independent parts: sessions (start one, refresh it, end it, revoke it,
 check an access token) and password login on top of them. Password login ends in
@@ -125,12 +123,20 @@ password_hasher = Argon2Hasher(
 
 ### The service, per request
 
+The service works in the request's database session, which must be created with
+`expire_on_commit=False`: the service reads model fields after committing, and an async session
+cannot reload an expired field.
+
 ```python
 from sessionwarden import AuthService
 from sessionwarden.sqlalchemy import build_auth_service
 
+session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
-def get_auth_service(db_session: AsyncSession = Depends(get_session)) -> AuthService:
+AppAuthService = AuthService[User, UserSession, int]
+
+
+def get_auth_service(db_session: AsyncSession = Depends(get_session)) -> AppAuthService:
     return build_auth_service(
         db_session,
         user_model=User,
@@ -140,13 +146,33 @@ def get_auth_service(db_session: AsyncSession = Depends(get_session)) -> AuthSer
     )
 ```
 
+The type parameters are the application's user model, session model and user key type. With
+them, `resolve_access_token` returns the application's own `User` and `UserSession` to the type
+checker, and the methods that take a user key expect an `int`. A bare `AuthService` works too,
+with `Any` in their place.
+
+`build_auth_service` checks the models on its first call and raises `ValueError`, naming the
+model and the field, if:
+- a model does not inherit its mixin or is not mapped;
+- the user key is not a single column;
+- the session has no foreign key to the user key, or more than one;
+- a foreign key of the session table cannot be resolved;
+- no index on the session table starts with the owner column;
+- the session model has lost the check constraint of `UserSessionMixin`;
+- the database session expires on commit.
+
+The result of the model checks is kept for models that pass, so every later call costs no
+inspection; models that fail are checked, and fail, on every call.
+
 ### Endpoints stay thin
 
 Schemas, rate limits, response headers and error formats belong to the application.
 
 ```python
 @router.post("/login")
-async def login(data: UserLogin, request: Request, auth: AuthService = Depends(get_auth_service)):
+async def login(
+    data: UserLogin, request: Request, auth: AppAuthService = Depends(get_auth_service)
+):
     pair = await auth.authenticate(
         data.email, data.password, user_agent=request.headers.get("user-agent")
     )
@@ -158,13 +184,13 @@ async def login(data: UserLogin, request: Request, auth: AuthService = Depends(g
 
 
 @router.post("/refresh")
-async def refresh(data: RefreshRequest, auth: AuthService = Depends(get_auth_service)):
+async def refresh(data: RefreshRequest, auth: AppAuthService = Depends(get_auth_service)):
     pair = await auth.refresh(data.refresh_token)
     return TokenResponse(...)
 
 
 @router.post("/logout", status_code=204)
-async def logout(data: RefreshRequest, auth: AuthService = Depends(get_auth_service)):
+async def logout(data: RefreshRequest, auth: AppAuthService = Depends(get_auth_service)):
     await auth.logout(data.refresh_token)
 ```
 
@@ -177,7 +203,7 @@ session belongs to the token's user. It returns the application's own `User` and
 ```python
 async def get_auth_context(
     credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    auth: AuthService = Depends(get_auth_service),
+    auth: AppAuthService = Depends(get_auth_service),
 ) -> AuthContext:
     if credentials is None:
         raise AuthenticationException("Authorization header missing")
@@ -192,15 +218,23 @@ its own, in one exception handler, so endpoints need no `try`/`except`:
 
 | Library error | Raised when |
 |---|---|
-| `InvalidCredentials` | login with an unknown email or a wrong password |
+| `InvalidCredentials` | login with an unknown or unsupported email, a wrong password, or a password no user can have set (too long, or one Argon2 cannot take) |
 | `CurrentPasswordIncorrect` | password change with a wrong current password |
 | `PasswordTooShort` | a new password is shorter than `min_password_length`; carries `min_length` |
 | `PasswordTooLong` | a new password is longer than `MAX_PASSWORD_LENGTH`; carries `max_length` |
+| `PasswordInvalidCharacters` | a new password holds a character its owner could not see or type again: a control character, an invisible one, a private use or unassigned code point |
 | `InvalidToken` | any rejected refresh or access token; the reason goes to the log only |
 | `UserNotFound` | the user behind a valid request no longer exists |
 | `SessionNotFound` | revoking a session that does not exist, belongs to another user or is no longer active |
 | `EmailAlreadyRegistered` | `ensure_email_available` finds the email taken |
-| `AuthServiceBusy` | the password hasher queue is full; a good fit for 503 with `Retry-After` |
+| `AuthServiceBusy` | the password hasher queue is full; carries `pending_count`; a good fit for 503 with `Retry-After` |
+
+All of them derive from `AuthError`. `ValueError` is not among them: it means the application
+called the library wrongly, not that a client sent something wrong. `AuthConfig` and
+`build_auth_service` raise it at startup, `get_user_sessions` for a `limit` or `offset` out of
+range, and `ensure_email_available` for an address the registration schema should have turned
+down. An exception handler for `AuthError` leaves it to the application's handler for
+unexpected errors.
 
 ### Password change, sessions, registration
 
@@ -223,9 +257,10 @@ A password change revokes every session of the user, the current one included.
 
 Registration stays in the application, since it creates the application's own rows. It takes
 two things from the library: `await auth.ensure_email_available(email)` and
-`await auth.hash_new_password(password)`. The second checks the same length limits as a
-password change and raises `PasswordTooShort` or `PasswordTooLong`; calling
-`password_hasher.hash` directly would skip them. The registration schema turns down an
+`await auth.hash_new_password(password)`. The second checks a new password the same way as a
+password change and raises `PasswordTooShort`, `PasswordTooLong` or
+`PasswordInvalidCharacters`; calling `password_hasher.hash` directly would skip the checks.
+The registration schema turns down an
 address `is_supported_email` does not accept: no one could sign in with it, and
 `ensure_email_available` raises `ValueError` for it rather than answering.
 
@@ -240,6 +275,21 @@ pair = await auth.start_session(user, user_agent=request.headers.get("user-agent
 ```
 
 Refresh, logout and revocation then work the same as after password login.
+
+### For the application's schemas
+
+The service checks its input itself, but a schema that checks first can point a 422 at the
+field. The same rules are public, so the schema and the service cannot disagree:
+
+| Name | What it gives the schema |
+|---|---|
+| `normalize_email(email)` | the form an address is stored and looked up in |
+| `is_supported_email(email)` | whether that form fits what the users table stores |
+| `password_length(password)` | the length the password limits apply to, after normalization |
+| `MAX_PASSWORD_LENGTH` | the longest password the library accepts |
+| `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for |
+
+The shortest password is the application's own `AuthConfig.min_password_length`.
 
 ## Schema
 
