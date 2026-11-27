@@ -4,7 +4,8 @@ Password and session authentication shared between applications: login, refresh 
 rotation, sessions, logout and password change. Endpoints, rate limits and error responses stay
 in the application; the library provides the logic behind them.
 
-Status: in development.
+Status: 0.1.0, the first release; the API may still change in minor versions before 1.0. Changes
+are listed in the [changelog](CHANGELOG.md).
 
 ## Installation
 
