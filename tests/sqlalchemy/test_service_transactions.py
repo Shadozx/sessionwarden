@@ -378,6 +378,38 @@ class TestRefreshConcurrency:
         revoked_session_events = [log for log in logs if log["event"] == REVOKED_SESSION_EVENT]
         assert len(revoked_session_events) == 1
 
+    async def test_logout_after_concurrent_logout_releases_session_lock(
+        self,
+        auth_caller: AuthCaller,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+        login_tokens: TokenPair,
+        session_id: UUID,
+        held_update: FirstCallGate,
+    ):
+        # Two tabs log out with one token: the second finds the session revoked only once it
+        # holds the lock
+        refresh_token = login_tokens.refresh_token
+
+        async def log_out_and_lock_row() -> None:
+            async with session_factory() as db_session:
+                await auth_in(db_session, password_hasher).logout(refresh_token)
+
+                # The session is still open, so only the end of the logout's own transaction
+                # can have released the row
+                await lock_without_waiting(session_factory, IntKeyUserSession, session_id)
+
+        first_result, _ = await run_second_behind_first(
+            auth_caller(lambda auth: auth.logout(refresh_token)),
+            log_out_and_lock_row(),
+            gate=held_update,
+            session_factory=session_factory,
+        )
+
+        assert first_result is None
+        stored = await stored_session(session_factory, session_id)
+        assert stored.revoked_reason == SessionRevocationReason.LOGOUT
+
 
 class TestAuthenticateConcurrency:
     async def test_authenticate_concurrent_rehash_returns_tokens_to_both(

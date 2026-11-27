@@ -323,6 +323,10 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         resolved = await self._resolve_refresh_token(refresh_token)
         if resolved is None:
+            # Nothing to write, but the session may have been locked before it turned out to be
+            # finished: committing ends the transaction, so the row is not held until the
+            # application closes its session
+            await self._unit_of_work.commit()
             return
 
         user_session = resolved.user_session

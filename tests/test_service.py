@@ -116,6 +116,8 @@ UNSUPPORTED_EMAIL_LOG = {
 LOGIN_COMMIT_COUNT = 2
 # Commits of a rejected login: only the read transaction before Argon2
 REJECTED_LOGIN_COMMIT_COUNT = 1
+# Commits of a logout that ignores its token: nothing is written, the transaction only ends
+IGNORED_LOGOUT_COMMIT_COUNT = 1
 
 # A current secret of the kind issued before secrets were derived from the generation
 REFRESH_SECRET = "random-refresh-secret"
@@ -893,6 +895,15 @@ def without_revocation(user_session: FakeUserSession) -> FakeUserSession:
     return dataclasses.replace(user_session, revoked_at=None, revoked_reason=None)
 
 
+def revoke(user_session: FakeUserSession) -> None:
+    user_session.revoked_at = NOW - ONE_SECOND
+    user_session.revoked_reason = SessionRevocationReason.LOGOUT
+
+
+def expire(user_session: FakeUserSession) -> None:
+    user_session.expires_at = NOW - ONE_SECOND
+
+
 def keep_unrotated(user_session: FakeUserSession) -> None:
     pass
 
@@ -1313,7 +1324,7 @@ class TestLogout:
 
         assert logs == [{"event": "refresh_token_rejected_malformed", "log_level": "warning"}]
         assert session_store.locked_ids == []
-        assert unit_of_work.commits == 0
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
 
     @pytest.mark.parametrize("signature", FORGED_SIGNATURES)
     async def test_logout_invalid_signature_skips_revocation(
@@ -1336,7 +1347,7 @@ class TestLogout:
         ]
         assert active_session.revoked_at is None
         assert session_store.locked_ids == []
-        assert unit_of_work.commits == 0
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
 
     async def test_logout_unknown_session_skips_revocation(
         self,
@@ -1357,7 +1368,51 @@ class TestLogout:
             }
         ]
         assert session_store.updated == []
-        assert unit_of_work.commits == 0
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
+
+    @pytest.mark.parametrize(
+        "make_finished",
+        [pytest.param(revoke, id="revoked"), pytest.param(expire, id="expired")],
+    )
+    async def test_logout_finished_session_skips_revocation(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+        make_finished: Callable[[FakeUserSession], None],
+    ):
+        make_finished(active_session)
+        finished = dataclasses.replace(active_session)
+
+        await service.logout(refresh_token_for(active_session))
+
+        assert active_session == finished
+        assert session_store.locked_ids == []
+        assert session_store.updated == []
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
+
+    async def test_logout_session_revoked_while_waiting_for_lock_ends_transaction(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+    ):
+        # As a password change that won the lock: its revocation must stay as it was
+        def revoke_for_password_change(session_id: UUID) -> None:
+            active_session.revoked_at = NOW
+            active_session.revoked_reason = SessionRevocationReason.PASSWORD_CHANGED
+
+        session_store.on_lock = revoke_for_password_change
+
+        await service.logout(refresh_token_for(active_session))
+
+        assert active_session.revoked_reason == SessionRevocationReason.PASSWORD_CHANGED
+        # The lock was taken, so the commit is what releases it
+        assert session_store.locked_ids == [active_session.id]
+        assert session_store.updated == []
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
 
     @pytest.mark.parametrize(
         "make_rotation_state",
@@ -1861,15 +1916,6 @@ class TestChangePassword:
         assert user.hashed_password == STORED_HASH
         assert user_store.locked_keys == []
         assert unit_of_work.commits == 0
-
-
-def revoke(user_session: FakeUserSession) -> None:
-    user_session.revoked_at = NOW - ONE_SECOND
-    user_session.revoked_reason = SessionRevocationReason.LOGOUT
-
-
-def expire(user_session: FakeUserSession) -> None:
-    user_session.expires_at = NOW - ONE_SECOND
 
 
 def expire_now(user_session: FakeUserSession) -> None:
