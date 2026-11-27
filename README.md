@@ -514,6 +514,100 @@ Tokens themselves:
   with the same key, such as an email confirmation link, would pass as an access token if its
   claims fit.
 
+## The application's responsibilities
+
+The library leaves these to the application, which knows its HTTP layer, its responses and its
+logs:
+
+- **Rate limits.** Without them the Argon2 queue is a lever for denial of service, and login
+  and `ensure_email_available` let anyone probe which addresses are registered. Password change
+  needs a limit too: with a stolen access token it is a way to guess the current password.
+  Refresh needs one per session or client address: concurrent refreshes of one session queue on
+  its row lock, each holding a connection of the pool, so the database session also gets a
+  `lock_timeout`.
+- **Size limits** on the request body, and length limits in the schemas: an email address fits
+  255 characters, a refresh token 256, a password `MAX_PASSWORD_LENGTH`. The service turns longer
+  input down too, but only after the request has been read and parsed.
+- **Explicit response schemas.** `resolve_access_token` returns the `User` model with its
+  `hashed_password`, and `get_user_sessions` returns session rows with their refresh token
+  hashes; a response built from the models as they are would send them out.
+- **Registration** checks the address with `is_supported_email` and hashes the password with
+  `hash_new_password`. `ensure_email_available` only answers the form: two registrations can
+  both pass it, and the unique constraint on `email` decides, so the application turns its
+  `IntegrityError` into "email already registered".
+- **The user key is no personal data.** It goes into the `sub` claim of every access token and
+  into the log events, so an email address or a phone number makes a poor key.
+- **The user agent is the client's text.** A screen of sessions shows it escaped, like any
+  other input.
+- **Tracebacks without local variables.** The frames of the service hold plain passwords and
+  live refresh tokens. structlog's `ExceptionDictTransformer` and rich tracebacks show locals by
+  default, so they get `show_locals=False`; Sentry gets local variables turned off, or at least
+  `current_password`, `new_password` and `refresh_token` in its scrubber.
+- **No tokens in the logs.** The application and its proxies do not log the `Authorization`
+  header or request bodies with passwords and tokens.
+- **Notifications.** The library sends no mail: telling a user about a new login or a password
+  change is the application's, after the call returns.
+- **Sessions of users who never log in again** stay in the table until the application deletes
+  them; the library deletes expired sessions only at the user's next login.
+
+An application that validates addresses with pydantic's `EmailStr` gets one harmless alias:
+`EmailStr` turns the Kelvin sign into an ASCII `K`, so `Kate@example.com` written with it signs
+in to the account of `kate@example.com` and cannot register a second one.
+
+## Log events
+
+The library logs through `structlog.get_logger()` and never configures structlog: the
+application's processors decide the format, so the events look like the application's own.
+Event names, levels and fields are part of the library's interface and change only in a new
+minor or major version.
+
+What the fields hold:
+
+- `user_id`: the user key, as the application declared it;
+- `session_id`: the session id as a string;
+- `email_fingerprint`: `fingerprint_email` of the address, keyed with `email_fingerprint_key`,
+  for an address with no user behind it;
+- `match`: how the refresh token matched, `CURRENT` or `PREVIOUS_IN_GRACE`.
+
+No event holds an email address, a password, a token or a user agent. An access token turned
+down for its signature, expiry, issuer, audience or claims logs nothing, or every expired token
+would; the events below start once the token is valid.
+
+| Event | Level | Fields | When |
+|---|---|---|---|
+| `user_authenticate_success` | info | `user_id`, `session_id` | a login started a session |
+| `user_authenticate_failed` | warning | `user_id` or `email_fingerprint` | a wrong password, or an address with no user |
+| `user_authenticate_rejected_unsupported_email` | warning | | an address the users table cannot hold, before the database |
+| `user_authenticate_rejected_password_too_long` | warning | `email_fingerprint` | a password longer than any that can be set, before the database |
+| `user_authenticate_rejected_password_unencodable` | warning | `email_fingerprint` | a password with a lone surrogate, before the database |
+| `user_authenticate_rejected_user_deleted` | warning | `user_id` | the user was deleted while the password was checked |
+| `user_authenticate_rejected_password_changed` | warning | `user_id` | the password changed while it was checked |
+| `password_rehashed` | info | `user_id` | a login saved a hash with the current Argon2 parameters |
+| `password_rehash_skipped_queue_full` | warning | `user_id`, `pending_count` | the hasher queue was full; the login went on with the old hash |
+| `password_hash_invalid` | error | | a stored hash cannot be parsed; the login or password change fails |
+| `user_session_user_agent_discarded` | warning | `user_id` | a user agent other than printable ASCII, stored as `None` |
+| `user_session_refresh_success` | info | `session_id`, `match` | a refresh issued tokens |
+| `user_logout_success` | info | `session_id`, `match` | a logout ended its session |
+| `refresh_token_rejected_malformed` | warning | | a refresh token that is not `sid.secret.signature` |
+| `refresh_token_rejected_invalid_signature` | warning | `session_id` | a refresh token with a wrong signature |
+| `refresh_token_rejected_session_not_found` | warning | `session_id` | a refresh token for a session that does not exist |
+| `refresh_token_used_on_revoked_session` | warning | `session_id`, `revoked_reason` | a refresh token for a revoked session |
+| `refresh_token_rejected_session_expired` | info | `session_id` | a refresh token for an expired session |
+| `refresh_token_reuse_detected` | warning | `session_id`, `user_id` | refresh with a reused token; the session is revoked |
+| `logout_token_reuse_detected` | warning | `session_id`, `user_id` | logout with a reused token; the session is revoked |
+| `refresh_replay_unavailable` | warning | `session_id` | a retry in the grace window for a session whose secret cannot be derived again |
+| `token_rejected_malformed_session_id` | warning | | a valid access token whose `sid` is not a UUID: only a holder of `secret_key` could sign it |
+| `token_rejected_session_inactive` | warning | `session_id` | an access token for a session that is revoked, expired or gone |
+| `token_rejected_session_user_mismatch` | warning | `session_id`, `user_id`, `token_user_id` | an access token whose `sub` is not the session's user |
+| `password_update_success` | info | `user_id`, `revoked_count` | a password change; every session was revoked |
+| `password_update_failed` | warning | `user_id` | a password change with a wrong current password |
+| `password_update_rejected_password_changed` | warning | `user_id` | the password changed while the current one was checked |
+| `user_session_revoked` | info | `user_id`, `session_id` | `revoke_session` |
+| `user_session_permission_denied` | warning | `user_id`, `session_id` | `revoke_session` for another user's session |
+| `user_sessions_revoked` | info | `user_id`, `revoked_count` | `revoke_other_sessions` |
+| `user_sessions_revoked_all` | info | `user_id`, `revoked_count` | `revoke_all_sessions` |
+| `transaction_rollback_failed` | error | `error_type` | the rollback after a failed call failed too; the original error is raised |
+
 ## Development
 
 Tests of the SQLAlchemy layer run against Postgres in a container, so Docker must be running.
