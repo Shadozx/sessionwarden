@@ -333,6 +333,59 @@ convention. The check constraint has a name of its own, but a naming convention 
 template rewrites it as well: under such a convention the migration carries the rewritten
 name, not the one in the table above.
 
+## Requirements
+
+The library works as described only where each of these holds:
+
+- **Python 3.11 or later, the same version on every server of the application.** Which
+  characters a new password may hold follows the Unicode version of the Python running, so
+  servers on different versions would accept different passwords.
+- **Postgres.** Refresh, logout, login and password change serialize on `SELECT ... FOR
+  UPDATE`. SQLite ignores it without an error, and the protection against concurrent requests
+  is gone with it.
+- **`READ COMMITTED`, the Postgres default.** Under `REPEATABLE READ` or `SERIALIZABLE`, a
+  `FOR UPDATE` on a row that a concurrent transaction has changed and committed raises a
+  serialization error, and the client gets a 500 instead of `InvalidCredentials` or
+  `InvalidToken`. The concurrency tests run under `READ COMMITTED`, in the orders they set up,
+  not in every possible interleaving.
+- **The service comes from `build_auth_service`.** An `AuthService` built by hand skips the model
+  checks and the `expire_on_commit=False` check.
+- **No joined-table inheritance** for the user or session model.
+- **Synchronized clocks (NTP)** on the servers that issue and check tokens: `iat` is checked
+  without leeway, so a token from a server whose clock runs ahead is rejected as not yet valid.
+
+## Transactions
+
+The service owns the transaction of the database session it is given: it commits it, in some
+methods more than once, and rolls it back when a method fails. So when the application calls a
+method, the session must hold no uncommitted changes of the application's own; anything the
+application writes, such as a counter of failed logins, goes after the call or in a session of
+its own.
+
+| Method | Database work |
+|---|---|
+| `authenticate` | reads the user and **commits before Argon2**, so no connection waits on the hash; then locks the user row, saves a rehashed password if one is due, starts the session and commits |
+| `start_session` | deletes the user's expired sessions, creates the session and commits |
+| `refresh`, `logout` | read the session without a lock and lock it only while it can still be used; save the rotation or the revocation and commit. A `logout` that ignores its token commits all the same, which writes nothing and ends its transaction |
+| `change_password` | reads the user and **commits before Argon2**; then locks the user row, saves the new hash, revokes every session and commits |
+| `revoke_session` | reads the session without a lock and locks it only while it is active and the user's own; revokes it and commits |
+| `revoke_other_sessions`, `revoke_all_sessions` | revoke with one update and commit |
+| `resolve_access_token`, `get_user_sessions`, `ensure_email_available` | only read; nothing is committed |
+| `hash_new_password` | no database work |
+
+A refresh token used again outside the grace window revokes its session, and that revocation is
+committed before `InvalidToken` is raised, so the request's rollback cannot undo it.
+
+Every method that writes or locks rows rolls the session back when it fails, on any
+`Exception`, `AuthError` included, and raises the same error. A rollback that fails itself is
+logged as `transaction_rollback_failed` and does not replace the original error. Cancellation
+(`asyncio.CancelledError`) is let through without a rollback: awaiting the database in a
+cancelled task could hang it, and closing the session rolls it back anyway.
+
+A method that only reads leaves its transaction open: after `resolve_access_token` an endpoint
+still holds one. An endpoint that goes on to a slow outside call commits or rolls back its
+session first, so the connection is not held idle in a transaction.
+
 ## Development
 
 Tests of the SQLAlchemy layer run against Postgres in a container, so Docker must be running.
