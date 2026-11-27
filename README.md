@@ -338,8 +338,8 @@ name, not the one in the table above.
 The library works as described only where each of these holds:
 
 - **Python 3.11 or later, the same version on every server of the application.** Which
-  characters a new password may hold follows the Unicode version of the Python running, so
-  servers on different versions would accept different passwords.
+  characters a new password may hold follows the Unicode version of the Python running (see
+  [Passwords](#passwords)), so servers on different versions would accept different passwords.
 - **Postgres.** Refresh, logout, login and password change serialize on `SELECT ... FOR
   UPDATE`. SQLite ignores it without an error, and the protection against concurrent requests
   is gone with it.
@@ -385,6 +385,134 @@ cancelled task could hang it, and closing the session rolls it back anyway.
 A method that only reads leaves its transaction open: after `resolve_access_token` an endpoint
 still holds one. An endpoint that goes on to a slow outside call commits or rolls back its
 session first, so the connection is not held idle in a transaction.
+
+## Passwords
+
+**Normalization.** `Argon2Hasher` normalizes a password before hashing and verifying it, so the
+application cannot forget to: non-ASCII spaces (no-break, ideographic and the other `Zs`
+characters) become the ASCII space, then the string goes to NFC. This is the mapping of RFC 8265
+OpaqueString. It is part of what gets hashed, so it never changes: a different mapping would
+stop stored passwords from matching.
+
+**Characters.** A new password, in `change_password` and `hash_new_password`, must pass the
+OpaqueString rule, or `PasswordInvalidCharacters` is raised. The rule turns down what a user
+could neither see nor type again: control characters, invisible ones (zero-width spaces, the
+byte order mark, direction overrides), private use and unassigned code points, noncharacters.
+Joiners pass only where a script needs them, as in Persian. Letters of every script, spaces
+inside the password and emoji pass. Nothing is removed silently: apart from the space mapping
+above, a new password either keeps a character as it is or is turned down.
+
+A password being checked, at login and as the current password of a change, meets only one
+character check: a lone surrogate, which has no UTF-8 form, fails at once. Everything else goes
+to Argon2. The rule follows the Unicode tables of the Python running and of `precis-i18n`, and
+a release of either may move a character across it; a stored password must keep working when
+that happens. On Python 3.11 (Unicode 14.0), emoji added in later Unicode versions are
+unassigned and so turned down in a new password.
+
+**Length.** A new password is at least `AuthConfig.min_password_length` characters (15 by
+default, and never less: the library has no second factor, and NIST SP 800-63B asks 15 of a
+password alone) and at most `MAX_PASSWORD_LENGTH` (128), counted after normalization. A
+password being checked meets only the maximum, so raising the minimum later locks no one out.
+A string longer than 4096 characters is too long without being normalized, so a huge request
+body never holds up the event loop.
+
+**Argon2.** Argon2id, with the RFC 9106 "low memory" parameters by default: `time_cost=3`,
+`memory_cost_kib=65536` (64 MiB), `parallelism=4`. The lowest allowed are the OWASP minimum:
+2, 19456 (19 MiB) and 1.
+
+- `Argon2Hasher(concurrency=..., max_queue=...)` runs at most `concurrency` hashes at once in
+  its own worker pool, so the memory of one process peaks at about `concurrency ×
+  memory_cost_kib`. Each hash runs `parallelism` threads: `concurrency × parallelism` close to
+  the number of cores is a good start.
+- When `concurrency + max_queue` hashes are already running or waiting, the next call raises
+  `AuthServiceBusy`.
+- A login whose stored hash was made with other parameters rehashes the password. When the
+  queue is full, the upgrade is skipped and the login goes on.
+- Change the parameters rarely. Until a user logs in again, their stored hash costs the old
+  time, while a login for an unknown email costs the new one, so response times tell
+  registered addresses from unknown ones; in accounts that never log in again, that lasts.
+- A login for an unknown email runs Argon2 against a random hash all the same, so it takes as
+  long as a wrong password.
+- A stored hash that cannot be parsed makes the login fail as a wrong password would, with
+  `InvalidCredentials`, and logs `password_hash_invalid`. That event carries no user: the
+  `user_authenticate_failed` next to it does.
+
+## Sessions and refresh tokens
+
+Each login, by password or through `start_session`, creates a session row; its id is the `sid`
+of both tokens.
+
+- **Access token:** a JWT signed with `secret_key`, valid for `access_token_ttl` (15 minutes by
+  default). `resolve_access_token` checks the session on every request, so a revoked session
+  stops its access tokens at once, not when they expire.
+- **Refresh token:** `sid.secret.signature`, signed with `refresh_hmac_key`. Every `refresh`
+  rotates it: the old token becomes the previous one and a new one is issued.
+- **Lifetime:** a session expires `session_idle_ttl` (30 days) after its last refresh, and never
+  later than `session_max_ttl` (90 days) after it was created; then the user logs in again.
+- **Reuse:** a refresh token used again is taken for a stolen one, and the session is revoked
+  with `REUSE_DETECTED`; logout with it does the same. The one exception is the previous token
+  within `refresh_reuse_grace` (30 seconds by default, never longer than `access_token_ttl`):
+  it gets the same successor the first refresh issued, so a retry after a lost response does
+  not end the session.
+- **Revocation reasons:** `LOGOUT`, `REUSE_DETECTED`, `REVOKED_BY_USER` (revoking sessions,
+  "sign out everywhere") and `PASSWORD_CHANGED`.
+- **Cleanup:** a user's expired sessions are deleted when that user starts a new session. There
+  is no background cleanup, so the sessions of users who never log in again stay until the
+  application removes them.
+- **User agent:** stored once, when the session starts, and only as the client sent it:
+  printable ASCII, cut to 512 characters, as RFC 9110 has it. Anything else is stored as `None`
+  and logged as `user_session_user_agent_discarded`. Starlette, and so FastAPI, decodes headers
+  as latin-1, so UTF-8 in a header arrives garbled and is stored as `None`; an application that
+  needs non-ASCII device names decodes the header itself before passing it on.
+
+A client keeps reuse detection working by refreshing from one place: one component holds the
+refresh token, and parallel requests wait for its refresh instead of starting their own. When a
+refresh gets no response, it retries at once with the same token, inside the grace window. A
+longer grace forgives slower retries but also gives a thief with the previous token longer to
+use it unnoticed.
+
+## Security model
+
+What each key protects, and what follows when it leaks or is replaced. There is no key
+rotation (no `kid`, no list of earlier keys): replacing a key affects everything it signed at
+once.
+
+| Key | It signs | Leaked alone | Replaced |
+|---|---|---|---|
+| `secret_key` | access tokens | an access token for any user with an active session, given its `sub` and `sid` | every access token stops working; clients refresh and get new ones, sessions survive |
+| `refresh_hmac_key` | refresh token signatures | ends any session whose `sid` is known: a signed token with any secret is reuse | every refresh token stops working, so every user logs in again once their access token expires |
+| `refresh_secret_key` | the derived refresh secrets | nothing without `refresh_hmac_key` | only retries inside the grace window fail; sessions survive, as the database holds the hash of the current secret |
+| `email_fingerprint_key` | email fingerprints in the logs | addresses in the logs can be confirmed by trying candidates | new fingerprints no longer match those in older logs |
+
+Some of what an attacker needs is not secret:
+
+- **`sub` and `sid`** are in every access token in plain text, in the `user_authenticate_success`
+  event and in the sessions table. With `secret_key`, they give access as any user with an
+  active session. Protect the logs and database backups almost as the keys, and keep the keys
+  apart from the backups.
+- **Refresh secrets** are HMACs of `refresh-secret:{sid}:{generation}` under
+  `refresh_secret_key`, and the generation is in the sessions table. Both refresh keys with the
+  database give a valid refresh token for any session. Without the database, the generation is
+  guessed, and a wrong guess is reuse: the session is revoked after one try. A session never
+  refreshed yet is at generation 0, so there is nothing to guess.
+- **The database alone** gives no tokens: it stores Argon2 hashes of passwords and SHA-256
+  hashes of 256-bit refresh secrets.
+
+Tokens themselves:
+
+- **An access token is a bearer token:** whoever sees it, in a proxy log, a browser history or
+  developer tools, uses it until it expires, with no key. The application and its proxies do
+  not log the `Authorization` header or request bodies that carry tokens.
+- **A stolen refresh token** used by the thief first makes the owner's next refresh reuse, and
+  the session ends for both, with `refresh_token_reuse_detected` in the log. When the owner
+  never refreshes, the phone switched off, the thief keeps refreshing until `session_max_ttl`
+  without an alarm; the session list does not show it either, since the user agent is stored
+  only at login and no IP is stored.
+- **Within the grace window**, a replay of the previous token is served the current successor,
+  so a thief holding the previous token in those seconds raises no alarm.
+- **`secret_key` signs access tokens only.** They carry no `typ` claim, so another JWT signed
+  with the same key, such as an email confirmation link, would pass as an access token if its
+  claims fit.
 
 ## Development
 
