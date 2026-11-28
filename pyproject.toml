@@ -10,7 +10,7 @@ dependencies = [
     "argon2-cffi~=25.1.0",
     "precis-i18n~=1.1.2",
     "PyJWT~=2.15.1",
-    "structlog~=25.5.0",
+    "structlog>=25.5,<26.2",
 ]
 
 [project.optional-dependencies]
