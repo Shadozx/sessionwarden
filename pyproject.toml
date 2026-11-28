@@ -67,4 +67,7 @@ addopts = "--strict-markers --strict-config --import-mode=importlib"
 # lives in src/ rather than at the repository root
 pythonpath = ["."]
 asyncio_mode = "auto"
+# Set explicitly, as pytest-asyncio asks: every async fixture lives within one test, and the
+# fixtures with a wider scope are synchronous
+asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error"]
