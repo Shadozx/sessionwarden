@@ -2,10 +2,34 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    # Version updates come rarely and late. Vulnerabilities do not wait for this: security
+    # updates are a separate repository setting and open pull requests as soon as an advisory
+    # is published.
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    # A release is proposed only after it has been out for a while: broken or malicious
+    # releases are usually found and yanked within days
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    open-pull-requests-limit: 3
+    # Minor and patch updates of the development tools come as one pull request.
+    # Major updates and the library's own dependencies stay separate: a change to the latter
+    # is a change to what the library requires, and so a release of its own.
+    groups:
+      dev-dependencies:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    open-pull-requests-limit: 3
+    # Major updates of an action stay separate, to read their release notes first
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
