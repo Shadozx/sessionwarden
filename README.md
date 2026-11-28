@@ -410,6 +410,13 @@ a release of either may move a character across it; a stored password must keep 
 that happens. On Python 3.11 (Unicode 14.0), emoji added in later Unicode versions are
 unassigned and so turned down in a new password.
 
+So upgrading Python changes the rule for new passwords, just as upgrading `precis-i18n` does:
+treat it as such a change, and look at what the new Unicode version adds before you upgrade. It
+never touches stored passwords: NFC of a character that is already assigned does not change
+between Unicode versions. Run every server of one user database on the same Python version,
+and when servers on different versions come to share one database, move them all to the newer
+version.
+
 **Length.** A new password is at least `AuthConfig.min_password_length` characters (15 by
 default, and never less: the library has no second factor, and NIST SP 800-63B asks 15 of a
 password alone) and at most `MAX_PASSWORD_LENGTH` (128), counted after normalization. A
