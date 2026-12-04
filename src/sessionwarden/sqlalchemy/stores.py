@@ -155,7 +155,8 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
             .where(self._session_model.revoked_at.is_(None))
             .where(self._session_model.expires_at > now)
         )
-        row = result.tuples().one_or_none()
+        # Unpacked as it is: SQLAlchemy 2.1 types a row's columns and deprecates tuples()
+        row = result.one_or_none()
         if row is None:
             return None
 

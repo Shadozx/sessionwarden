@@ -1,14 +1,15 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, TypeVar
 from uuid import UUID
 
 import pytest
 from argon2 import PasswordHasher, profiles
 from pytest_mock import MockerFixture
-from sqlalchemy import Row, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 from structlog.typing import EventDict
@@ -136,9 +137,23 @@ def logged_matches(logs: list[EventDict], event: str) -> list[str]:
     return [log["match"] for log in logs if log["event"] == event]
 
 
+# Plain values rather than a Row, whose type parameters differ between SQLAlchemy 2.0 and 2.1
+@dataclass(frozen=True)
+class StoredSession:
+    refresh_generation: int
+    revoked_at: datetime | None
+    revoked_reason: SessionRevocationReason | None
+
+
+@dataclass(frozen=True)
+class StoredUser:
+    hashed_password: str
+    password_version: int
+
+
 async def stored_session(
     session_factory: async_sessionmaker[AsyncSession], session_id: UUID
-) -> Row[Any]:
+) -> StoredSession:
     # A session of its own, so the test reads what was committed, not an object in memory
     async with session_factory() as db_session:
         result = await db_session.execute(
@@ -148,10 +163,18 @@ async def stored_session(
                 IntKeyUserSession.revoked_reason,
             ).where(IntKeyUserSession.id == session_id)
         )
-        return result.one()
+        refresh_generation, revoked_at, revoked_reason = result.one()
+
+        return StoredSession(
+            refresh_generation=refresh_generation,
+            revoked_at=revoked_at,
+            revoked_reason=revoked_reason,
+        )
 
 
-async def stored_user(session_factory: async_sessionmaker[AsyncSession], user_key: int) -> Row[Any]:
+async def stored_user(
+    session_factory: async_sessionmaker[AsyncSession], user_key: int
+) -> StoredUser:
     # A session of its own, so the test reads what was committed, not an object in memory
     async with session_factory() as db_session:
         result = await db_session.execute(
@@ -159,7 +182,9 @@ async def stored_user(session_factory: async_sessionmaker[AsyncSession], user_ke
                 IntKeyUser.id == user_key
             )
         )
-        return result.one()
+        hashed_password, password_version = result.one()
+
+        return StoredUser(hashed_password=hashed_password, password_version=password_version)
 
 
 async def store_outdated_password_hash(
