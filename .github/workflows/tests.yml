@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # A new release of a dependency can break the library with no commit here; the run on the
+  # newest versions finds it within a week
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -12,11 +16,22 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # uv run would otherwise sync to uv.lock first and swap the versions the install step chose
+    env:
+      UV_NO_SYNC: "1"
 
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+        resolution: ["locked"]
+        # Both ends of the dependency ranges: the oldest releases on the oldest Python, the
+        # newest on the newest
+        include:
+          - python-version: "3.11"
+            resolution: "lowest-direct"
+          - python-version: "3.14"
+            resolution: "highest"
 
     steps:
       - name: Checkout code
@@ -32,9 +47,17 @@ jobs:
           version: "0.13.0"
           python-version: ${{ matrix.python-version }}
 
-      # Not editable, so the tests run against the built package rather than the src folder
+      # Not editable, so the tests run against the built package rather than the src folder.
+      # Without --upgrade, uv keeps the versions in uv.lock whatever the resolution.
       - name: Install dependencies
-        run: uv sync --frozen --no-editable
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          if [ "$RESOLUTION" = "locked" ]; then
+            uv sync --frozen --no-editable
+          else
+            uv sync --no-editable --upgrade --resolution "$RESOLUTION"
+          fi
 
       - name: Lint (ruff)
         run: uv run ruff check .
