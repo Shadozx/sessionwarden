@@ -52,7 +52,13 @@ from sessionwarden.rules import (
     classify_refresh_secret,
     is_session_active,
 )
-from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
+from sessionwarden.tokens import (
+    ParsedRefreshToken,
+    TokenCodec,
+    TokenPair,
+    hash_refresh_secret,
+    parse_refresh_token,
+)
 
 logger = structlog.get_logger()
 
@@ -84,7 +90,10 @@ def _rolls_back_on_error(
     """Roll the database session back when the method fails, then raise the same error.
 
     For the methods that write or lock rows: a failed call leaves no half-written change in
-    the application's session, and no row lock held until the application closes it.
+    the application's session, and no row lock held until the application closes it. A rollback
+    also expires every object the application has loaded in that session, so the checks that
+    need no database run before the decorated part, and a call they turn down rolls nothing
+    back.
     Cancellation is let through without a rollback: awaiting the database in a cancelled task
     could hang it, and the application's session cleanup rolls back as it closes.
     """
@@ -157,7 +166,6 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
-    @_rolls_back_on_error
     async def authenticate(self, email: str, password: str, *, user_agent: str | None) -> TokenPair:
         email = normalize_email(email)
         # No such address can have been registered, so it fails without reaching the database or
@@ -188,6 +196,12 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
             raise InvalidCredentials
 
+        return await self._authenticate(email, password, user_agent=user_agent)
+
+    @_rolls_back_on_error
+    async def _authenticate(
+        self, email: str, password: str, *, user_agent: str | None
+    ) -> TokenPair:
         existing_user = await self._user_store.get_by_email(email)
         # Kept apart from existing_user: the locked re-read below overwrites that object in
         # place, hash and version alike.
@@ -265,9 +279,16 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens
 
-    @_rolls_back_on_error
     async def refresh(self, refresh_token: str) -> TokenPair:
-        resolved = await self._resolve_refresh_token(refresh_token)
+        parsed_token = self._verify_refresh_token(refresh_token)
+        if parsed_token is None:
+            raise InvalidToken
+
+        return await self._refresh(parsed_token)
+
+    @_rolls_back_on_error
+    async def _refresh(self, parsed_token: ParsedRefreshToken) -> TokenPair:
+        resolved = await self._resolve_refresh_token(parsed_token)
         if resolved is None:
             raise InvalidToken
 
@@ -321,7 +342,10 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     async def logout(self, refresh_token: str) -> None:
         """End the session of a refresh token; a token that names no usable session is ignored."""
 
-        resolved = await self._resolve_refresh_token(refresh_token)
+        parsed_token = self._verify_refresh_token(refresh_token)
+        resolved = (
+            await self._resolve_refresh_token(parsed_token) if parsed_token is not None else None
+        )
         if resolved is None:
             # Nothing to write, but the session may have been locked before it turned out to be
             # finished: committing ends the transaction, so the row is not held until the
@@ -390,7 +414,6 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return user, user_session
 
-    @_rolls_back_on_error
     async def change_password(
         self, user_key: KeyT, *, current_password: str, new_password: str
     ) -> None:
@@ -407,6 +430,14 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
             raise CurrentPasswordIncorrect
 
+        await self._change_password(
+            user_key, current_password=current_password, new_password=new_password
+        )
+
+    @_rolls_back_on_error
+    async def _change_password(
+        self, user_key: KeyT, *, current_password: str, new_password: str
+    ) -> None:
         existing_user = await self._user_store.get_by_key(user_key)
         if existing_user is None:
             raise UserNotFound
@@ -587,7 +618,9 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         return tokens, user_session
 
-    async def _resolve_refresh_token(self, token: str) -> ResolvedRefreshToken[SessionT] | None:
+    def _verify_refresh_token(self, token: str) -> ParsedRefreshToken | None:
+        """The parts of a well-formed token with a valid signature; checked without the database."""
+
         parsed_token = parse_refresh_token(token)
         if parsed_token is None:
             logger.warning("refresh_token_rejected_malformed")
@@ -597,6 +630,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         if not self._codec.verify_refresh_token_signature(session_id, secret, signature):
             logger.warning("refresh_token_rejected_invalid_signature", session_id=str(session_id))
             return None
+
+        return parsed_token
+
+    async def _resolve_refresh_token(
+        self, parsed_token: ParsedRefreshToken
+    ) -> ResolvedRefreshToken[SessionT] | None:
+        session_id, secret, _ = parsed_token
 
         # Turned down before the lock when it can no longer be refreshed: a missing, revoked or
         # expired session stays so, and locking it would let a stream of requests with one token

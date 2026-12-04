@@ -125,9 +125,11 @@ OTHER_RANDOM_SECRET = "other-random-refresh-secret"
 WRONG_SECRET = "wrong-refresh-secret"
 ONE_MICROSECOND = timedelta(microseconds=1)
 
+MALFORMED_REFRESH_TOKEN = "malformed-token"
+FORGED_SIGNATURE = "forged-signature"
 MALFORMED_REFRESH_TOKENS = [
     pytest.param("", id="empty"),
-    pytest.param("malformed-token", id="malformed"),
+    pytest.param(MALFORMED_REFRESH_TOKEN, id="malformed"),
     pytest.param("invalid-uuid.secret.signature", id="invalid_uuid"),
     # Outside the ASCII format: rejected as malformed before the signature is checked, so a
     # lone surrogate cannot fail to encode there
@@ -135,7 +137,7 @@ MALFORMED_REFRESH_TOKENS = [
     pytest.param(f"{uuid4()}.\ud800.signature", id="lone_surrogate"),
 ]
 FORGED_SIGNATURES = [
-    pytest.param("forged-signature", id="ascii"),
+    pytest.param(FORGED_SIGNATURE, id="ascii"),
     pytest.param("0" * 64, id="wrong_hex"),
 ]
 WITHIN_GRACE_AGES = [
@@ -2580,6 +2582,77 @@ WRITE_METHOD_CALLS = [
         id="revoke_all_sessions",
     ),
 ]
+# Calls a check that needs no database turns down, each with the error it raises
+REJECTED_BEFORE_DATABASE_CALLS = [
+    pytest.param(
+        lambda service, user, user_session: service.authenticate(
+            LONE_SURROGATE_EMAIL, PASSWORD, user_agent=USER_AGENT
+        ),
+        InvalidCredentials,
+        id="authenticate_unsupported_email",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.authenticate(
+            EMAIL, "p" * (MAX_PASSWORD_LENGTH + 1), user_agent=USER_AGENT
+        ),
+        InvalidCredentials,
+        id="authenticate_password_too_long",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.authenticate(
+            EMAIL, UNHASHABLE_PASSWORD, user_agent=USER_AGENT
+        ),
+        InvalidCredentials,
+        id="authenticate_password_unhashable",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.refresh(MALFORMED_REFRESH_TOKEN),
+        InvalidToken,
+        id="refresh_malformed_token",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.refresh(
+            forged_token_for(user_session, FORGED_SIGNATURE)
+        ),
+        InvalidToken,
+        id="refresh_invalid_signature",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=""
+        ),
+        PasswordTooShort,
+        id="change_password_new_password_too_short",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password="n" * (MAX_PASSWORD_LENGTH + 1)
+        ),
+        PasswordTooLong,
+        id="change_password_new_password_too_long",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password=PASSWORD, new_password=UNHASHABLE_PASSWORD
+        ),
+        PasswordInvalidCharacters,
+        id="change_password_new_password_invalid_characters",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password="p" * (MAX_PASSWORD_LENGTH + 1), new_password=NEW_PASSWORD
+        ),
+        CurrentPasswordIncorrect,
+        id="change_password_current_password_too_long",
+    ),
+    pytest.param(
+        lambda service, user, user_session: service.change_password(
+            USER_KEY, current_password=UNHASHABLE_PASSWORD, new_password=NEW_PASSWORD
+        ),
+        CurrentPasswordIncorrect,
+        id="change_password_current_password_unhashable",
+    ),
+]
 ROLLBACK_FAILED_LOG = {
     "event": "transaction_rollback_failed",
     "log_level": "error",
@@ -2624,6 +2697,24 @@ class TestRollbackOnError:
     ):
         await call(service, user, active_session)
 
+        assert unit_of_work.rollbacks == 0
+
+    # A rollback expires every object the application loaded in its session, so a call turned
+    # down before it reaches the database must leave them as they are
+    @pytest.mark.parametrize(("call", "error_class"), REJECTED_BEFORE_DATABASE_CALLS)
+    async def test_write_method_rejected_before_database_does_not_roll_back(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        active_session: FakeUserSession,
+        call: WriteCall,
+        error_class: type[Exception],
+    ):
+        with pytest.raises(error_class):
+            await call(service, user, active_session)
+
+        assert unit_of_work.commits == 0
         assert unit_of_work.rollbacks == 0
 
     async def test_authenticate_wrong_password_rolls_back(
