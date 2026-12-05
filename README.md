@@ -40,8 +40,8 @@ The SQLAlchemy integration is imported from `sessionwarden.sqlalchemy`, so impor
 The example is a FastAPI application, but nothing in the library depends on FastAPI.
 
 The library has two independent parts: sessions (start one, refresh it, end it, revoke it,
-check an access token) and password login on top of them. Password login ends in
-`start_session`, and so does any other way of signing in the application adds later.
+check an access token) and password login on top of them. Any other way of signing in the
+application adds later ends in `start_session`.
 
 ### Models
 
@@ -267,13 +267,22 @@ address `is_supported_email` does not accept: no one could sign in with it, and
 
 ### Other ways of signing in
 
-Any way of signing in ends in `start_session`, which password login also uses. The application
-proves who the user is in its own way and asks the library to start a session:
+Any way of signing in ends in `start_session`. The application proves who the user is in its
+own way and asks the library to add a session:
 
 ```python
 user = ...  # identity verified by the application: an OAuth callback, a magic link code...
 pair = await auth.start_session(user, user_agent=request.headers.get("user-agent"))
+...  # the rest of the application's work, such as the defaults of a new account
+await db_session.commit()
 ```
+
+Unlike the other methods, `start_session` does not commit: the session is a step of the
+application's own transaction. The application commits once all its work is done, and a failure
+before that rolls back the session together with everything else, so a sign-up never leaves a
+user without the rest of the account. Until the commit, the tokens name a session the database
+does not hold: return them only after it. A user created in the same transaction is flushed
+first (`await db_session.flush()`), so it has its key.
 
 Refresh, logout and revocation then work the same as after password login.
 
@@ -358,15 +367,16 @@ The library works as described only where each of these holds:
 ## Transactions
 
 The service owns the transaction of the database session it is given: it commits it, in some
-methods more than once, and rolls it back when a method fails. So when the application calls a
-method, the session must hold no uncommitted changes of the application's own; anything the
+methods more than once, and rolls it back when a method fails. `start_session` alone is the other
+way round: it adds the session to the application's transaction and leaves the commit to the
+application (see "Other ways of signing in"). So when the application calls any other method, the session must hold no uncommitted changes of the application's own; anything the
 application writes, such as a counter of failed logins, goes after the call or in a session of
 its own.
 
 | Method | Database work |
 |---|---|
 | `authenticate` | reads the user and **commits before Argon2**, so no connection waits on the hash; then locks the user row, saves a rehashed password if one is due, starts the session and commits |
-| `start_session` | deletes the user's expired sessions, creates the session and commits |
+| `start_session` | deletes the user's expired sessions and creates the session; **does not commit**, the application does |
 | `refresh`, `logout` | read the session without a lock and lock it only while it can still be used; save the rotation or the revocation and commit. A `logout` that ignores its token commits all the same, which writes nothing and ends its transaction |
 | `change_password` | reads the user and **commits before Argon2**; then locks the user row, saves the new hash, revokes every session and commits |
 | `revoke_session` | reads the session without a lock and locks it only while it is active and the user's own; revokes it and commits |

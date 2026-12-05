@@ -5,13 +5,14 @@ from typing import Any
 
 import pytest
 from sqlalchemy import ForeignKey, Index, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 import sessionwarden.sqlalchemy.build as build_module
 from sessionwarden.config import AuthConfig
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.passwords import Argon2Hasher
+from sessionwarden.service import AuthService
 from sessionwarden.sqlalchemy import (
     UserAuthMixin,
     UserSessionMixin,
@@ -19,6 +20,7 @@ from sessionwarden.sqlalchemy import (
     revoked_reason_check,
 )
 from sessionwarden.sqlalchemy.build import ModelNames, inspect_models
+from sessionwarden.tokens import parse_refresh_token
 from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession, UuidKeyUser, UuidKeyUserSession
 
 CONFIG = AuthConfig(
@@ -263,6 +265,18 @@ def password_hasher() -> Iterator[Argon2Hasher]:
     hasher.shutdown()
 
 
+def auth_for_int_key(
+    db_session: AsyncSession, password_hasher: Argon2Hasher
+) -> AuthService[IntKeyUser, IntKeyUserSession, Any]:
+    return build_auth_service(
+        db_session,
+        user_model=IntKeyUser,
+        session_model=IntKeyUserSession,
+        config=CONFIG,
+        password_hasher=password_hasher,
+    )
+
+
 def make_user(user_model: type[Any], hashed_password: str) -> Any:
     if user_model is IntKeyUser:
         return IntKeyUser(email=EMAIL, username=USERNAME, hashed_password=hashed_password)
@@ -404,3 +418,60 @@ class TestBuildAuthService:
             )
         ).scalar_one()
         assert stored_user_agent is None
+
+    # Sign-up followed by a sign-in in one transaction of the application: the flush gives the
+    # user its key, which the session needs, and the application's commit saves both rows
+    async def test_build_auth_service_start_session_then_application_commit_saves_both(
+        self,
+        db_session: AsyncSession,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+    ):
+        auth = auth_for_int_key(db_session, password_hasher)
+        user = make_user(IntKeyUser, await auth.hash_new_password(PASSWORD))
+        db_session.add(user)
+        await db_session.flush()
+
+        tokens = await auth.start_session(user, user_agent=USER_AGENT)
+        await db_session.commit()
+
+        parsed_token = parse_refresh_token(tokens.refresh_token)
+        assert parsed_token is not None
+        async with session_factory() as other_session:
+            stored_owner = await other_session.scalar(
+                select(IntKeyUserSession.user_id).where(
+                    IntKeyUserSession.id == parsed_token.session_id
+                )
+            )
+            stored_user_id = await other_session.scalar(
+                select(IntKeyUser.id).where(IntKeyUser.email == EMAIL)
+            )
+        assert stored_user_id is not None
+        assert stored_owner == stored_user_id
+
+    # A step after the sign-in fails, and the application rolls back: neither row is saved
+    async def test_build_auth_service_start_session_then_application_rollback_saves_neither(
+        self,
+        db_session: AsyncSession,
+        session_factory: async_sessionmaker[AsyncSession],
+        password_hasher: Argon2Hasher,
+    ):
+        auth = auth_for_int_key(db_session, password_hasher)
+        user = make_user(IntKeyUser, await auth.hash_new_password(PASSWORD))
+        db_session.add(user)
+        await db_session.flush()
+
+        tokens = await auth.start_session(user, user_agent=USER_AGENT)
+        await db_session.rollback()
+
+        parsed_token = parse_refresh_token(tokens.refresh_token)
+        assert parsed_token is not None
+        async with session_factory() as other_session:
+            stored_session_id = await other_session.scalar(
+                select(IntKeyUserSession.id).where(IntKeyUserSession.id == parsed_token.session_id)
+            )
+            stored_user_id = await other_session.scalar(
+                select(IntKeyUser.id).where(IntKeyUser.email == EMAIL)
+            )
+        assert stored_session_id is None
+        assert stored_user_id is None

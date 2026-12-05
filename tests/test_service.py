@@ -257,7 +257,8 @@ class TestStartSession:
         assert user_session.refresh_generation == INITIAL_REFRESH_GENERATION
         assert user_session.revoked_at is None
         assert_tokens_name_session(tokens, user_session)
-        assert unit_of_work.commits == 1
+        # A step of the application's transaction: the application commits it
+        assert unit_of_work.commits == 0
 
     async def test_start_session_long_user_agent_sets_truncated_value(
         self,
@@ -369,6 +370,44 @@ class TestStartSession:
 
         assert session_store.sessions == {}
         assert unit_of_work.commits == 0
+
+    # The transaction is the application's: its pending changes are welcome, and a failure is
+    # left for it to roll back
+    async def test_start_session_pending_changes_adds_session_without_commit(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+    ):
+        unit_of_work.pending_changes = True
+
+        await service.start_session(user, user_agent=None)
+
+        assert len(session_store.sessions) == 1
+        assert unit_of_work.commits == 0
+
+    async def test_start_session_failing_store_raises_same_error_without_rollback(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        error = RuntimeError("Session insert failed")
+
+        async def fail_create(*args: object, **kwargs: object) -> FakeUserSession:
+            raise error
+
+        monkeypatch.setattr(session_store, "create", fail_create)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await service.start_session(user, user_agent=None)
+
+        assert exc_info.value is error
+        assert unit_of_work.commits == 0
+        assert unit_of_work.rollbacks == 0
 
     @staticmethod
     async def add_session(
@@ -2546,12 +2585,9 @@ WriteCall = Callable[
     [AuthService[FakeUser, FakeUserSession, int], FakeUser, FakeUserSession], Awaitable[object]
 ]
 
-# Every method that writes or locks rows, each called so that it reaches its commit
+# Every method that commits, each called so that it reaches its commit. start_session is not
+# among them: it leaves the commit to the application.
 WRITE_METHOD_CALLS = [
-    pytest.param(
-        lambda service, user, user_session: service.start_session(user, user_agent=USER_AGENT),
-        id="start_session",
-    ),
     pytest.param(
         lambda service, user, user_session: service.authenticate(
             EMAIL, PASSWORD, user_agent=USER_AGENT

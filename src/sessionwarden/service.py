@@ -157,11 +157,15 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         self._clock = clock
         self._codec = TokenCodec(config)
 
-    @_rolls_back_on_error
     async def start_session(self, user: UserT, *, user_agent: str | None) -> TokenPair:
-        """Start a session for a user whose identity is already verified, and commit it.
+        """Add a session for a user whose identity is already verified, without committing it.
 
-        Password login ends here, and so does any other way of signing in.
+        For a way of signing in the application adds, such as an OAuth callback or a sign-up
+        that signs the user in. It is a step of the application's own transaction rather than
+        an operation of its own: the application commits once the rest of its work is done,
+        and a failure anywhere before that rolls back the session along with the user. Until
+        the commit, the tokens name a session the database does not hold. A user created in
+        the same transaction must be flushed first, so it has its key.
         """
 
         tokens, _ = await self._start_session(user, user_agent=user_agent)
@@ -269,6 +273,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             await self._user_store.update(locked_user)
 
         tokens, user_session = await self._start_session(locked_user, user_agent=user_agent)
+        await self._unit_of_work.commit()
 
         if rehashed_password is not None:
             logger.info("password_rehashed", user_id=user_key)
@@ -616,8 +621,8 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         )
         tokens = self._issue_tokens(user_key, session_id, secret, now)
 
-        await self._unit_of_work.commit()
-
+        # Not committed here: password login commits itself, start_session leaves it to the
+        # application
         return tokens, user_session
 
     def _verify_refresh_token(self, token: str) -> ParsedRefreshToken | None:
