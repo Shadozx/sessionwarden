@@ -24,6 +24,11 @@ MIN_PASSWORD_LENGTH_FLOOR = 15
 
 LIFETIME_FIELD_NAMES = ("access_token_ttl", "session_idle_ttl", "session_max_ttl")
 
+# The grace window only covers the retry of a refresh whose answer was lost, which takes seconds,
+# or a few minutes for a mobile app paused in the background. A cap of its own, whatever the
+# access token lifetime, keeps a configuration from turning reuse detection off.
+MAX_REFRESH_REUSE_GRACE = timedelta(minutes=5)
+
 
 @dataclass(frozen=True, kw_only=True)
 class AuthConfig:
@@ -93,6 +98,9 @@ class AuthConfig:
         # detection off; it only covers a retry of a refresh whose answer was lost
         if self.refresh_reuse_grace > self.access_token_ttl:
             raise ValueError("refresh_reuse_grace must not exceed access_token_ttl.")
+        if self.refresh_reuse_grace > MAX_REFRESH_REUSE_GRACE:
+            max_seconds = int(MAX_REFRESH_REUSE_GRACE.total_seconds())
+            raise ValueError(f"refresh_reuse_grace must not exceed {max_seconds} seconds.")
         if self.session_idle_ttl > self.session_max_ttl:
             raise ValueError("session_idle_ttl must not exceed session_max_ttl.")
 

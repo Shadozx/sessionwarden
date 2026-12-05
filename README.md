@@ -469,9 +469,10 @@ of both tokens.
   later than `session_max_ttl` (90 days) after it was created; then the user logs in again.
 - **Reuse:** a refresh token used again is taken for a stolen one, and the session is revoked
   with `REUSE_DETECTED`; logout with it does the same. The one exception is the previous token
-  within `refresh_reuse_grace` (30 seconds by default, never longer than `access_token_ttl`):
-  it gets the same successor the first refresh issued, so a retry after a lost response does
-  not end the session.
+  within `refresh_reuse_grace` (30 seconds by default, never longer than `access_token_ttl` or
+  5 minutes): it gets the same successor the first refresh issued, so a retry after a lost
+  response does not end the session. A zero `refresh_reuse_grace` turns this off: the previous
+  token is a reuse even at the instant of the rotation.
 - **Revocation reasons:** `LOGOUT`, `REUSE_DETECTED`, `REVOKED_BY_USER` (revoking sessions,
   "sign out everywhere") and `PASSWORD_CHANGED`.
 - **Cleanup:** a user's expired sessions are deleted when that user starts a new session. There

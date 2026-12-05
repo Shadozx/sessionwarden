@@ -7,6 +7,7 @@ import pytest
 
 from sessionwarden.config import (
     FORBIDDEN_SECRETS,
+    MAX_REFRESH_REUSE_GRACE,
     MIN_PASSWORD_LENGTH_FLOOR,
     MIN_SECRET_LENGTH,
     AuthConfig,
@@ -249,15 +250,32 @@ class TestLifetimeFields:
             make_config(refresh_reuse_grace=negative_grace)
 
     def test_refresh_reuse_grace_equal_to_access_token_ttl_accepted(self):
-        config = make_config(refresh_reuse_grace=DEFAULT_ACCESS_TOKEN_TTL)
+        # Shorter than the cap on the grace, so only the access token lifetime limits it
+        short_access_token_ttl = MAX_REFRESH_REUSE_GRACE - timedelta(seconds=1)
 
-        assert config.refresh_reuse_grace == config.access_token_ttl == DEFAULT_ACCESS_TOKEN_TTL
+        config = make_config(
+            access_token_ttl=short_access_token_ttl, refresh_reuse_grace=short_access_token_ttl
+        )
+
+        assert config.refresh_reuse_grace == config.access_token_ttl == short_access_token_ttl
 
     def test_refresh_reuse_grace_greater_than_access_token_ttl_raises_value_error(self):
         message = "refresh_reuse_grace must not exceed access_token_ttl."
 
         with pytest.raises(ValueError, match=exact_message(message)):
             make_config(refresh_reuse_grace=DEFAULT_ACCESS_TOKEN_TTL + timedelta(seconds=1))
+
+    def test_refresh_reuse_grace_equal_to_cap_accepted(self):
+        config = make_config(refresh_reuse_grace=MAX_REFRESH_REUSE_GRACE)
+
+        assert config.refresh_reuse_grace == MAX_REFRESH_REUSE_GRACE
+
+    # The access token outlives the cap, so only the cap turns the grace down
+    def test_refresh_reuse_grace_greater_than_cap_raises_value_error(self):
+        message = "refresh_reuse_grace must not exceed 300 seconds."
+
+        with pytest.raises(ValueError, match=exact_message(message)):
+            make_config(refresh_reuse_grace=MAX_REFRESH_REUSE_GRACE + timedelta(seconds=1))
 
     def test_session_idle_ttl_equal_to_session_max_ttl_accepted(self):
         session_ttl = timedelta(days=60)

@@ -50,14 +50,17 @@ def classify_refresh_secret(
     """Which stored secret a presented one matches; hashes are compared in constant time.
 
     The previous secret still counts within the grace window after a rotation, so a client
-    whose refresh response got lost can repeat the request. Any other secret is a reuse.
+    whose refresh response got lost can repeat the request. Any other secret is a reuse. A zero
+    window turns the grace off: the previous secret never counts, not even at the instant of
+    the rotation.
     """
 
     if hmac.compare_digest(secret_hash, current_hash):
         return RefreshTokenMatch.CURRENT
 
     if (
-        previous_hash is not None
+        config.refresh_reuse_grace > timedelta(0)
+        and previous_hash is not None
         and rotated_at is not None
         and hmac.compare_digest(secret_hash, previous_hash)
         and now - rotated_at <= config.refresh_reuse_grace

@@ -126,6 +126,14 @@ class TestClassifyRefreshSecret:
 
         assert match is RefreshTokenMatch.MISMATCH
 
+    # A refresh in the same instant as the rotation: no time has passed, yet the grace is off
+    def test_classify_refresh_secret_zero_grace_previous_secret_at_rotation_returns_mismatch(
+        self,
+    ):
+        match = self.classify(PREVIOUS_HASH, rotated_at=NOW, config=NO_GRACE_CONFIG)
+
+        assert match is RefreshTokenMatch.MISMATCH
+
     def test_classify_refresh_secret_other_secret_returns_mismatch(self):
         assert self.classify(OTHER_HASH) is RefreshTokenMatch.MISMATCH
 
