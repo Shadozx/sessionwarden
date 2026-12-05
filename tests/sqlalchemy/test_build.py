@@ -164,6 +164,55 @@ class UnmappedUser(UserAuthMixin):
     pass
 
 
+# Joined-table inheritance: the subclass keeps its own fields in a table of its own
+class JoinedUser(OwnerUser):
+    __tablename__ = "joined_users"
+
+    id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), primary_key=True)
+
+
+class OwnerSession(BrokenBase, UserSessionMixin):
+    __tablename__ = "owner_sessions"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+class JoinedSession(OwnerSession):
+    __tablename__ = "joined_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owner_sessions.id"), primary_key=True)
+
+
+class SessionWithNullableOwner(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_nullable_owner"
+
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
+def active_sessions_index(name: str) -> Index:
+    """A partial index on the owner, limited to sessions not revoked."""
+
+    return Index(name, "user_id", postgresql_where=text("revoked_at IS NULL"))
+
+
+class SessionWithPartialOwnerIndex(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_partial_owner_index"
+    __table_args__ = table_args_with(
+        active_sessions_index("ix_sessions_with_partial_owner_index_user")
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"))
+
+
+class SessionWithPartialAndFullOwnerIndexes(BrokenBase, UserSessionMixin):
+    __tablename__ = "sessions_with_partial_and_full_owner_indexes"
+    __table_args__ = table_args_with(
+        active_sessions_index("ix_sessions_with_partial_and_full_owner_indexes_user")
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("owner_users.id"), index=True)
+
+
 BROKEN_MODELS = [
     pytest.param(
         PlainUser,
@@ -242,6 +291,31 @@ BROKEN_MODELS = [
         "__table_args__ of its own replaces the mixin's.",
         id="table_args_replaced",
     ),
+    pytest.param(
+        JoinedUser,
+        OwnerSession,
+        "JoinedUser must not inherit another mapped model.",
+        id="user_inheriting_mapped_model",
+    ),
+    pytest.param(
+        OwnerUser,
+        JoinedSession,
+        "JoinedSession must not inherit another mapped model.",
+        id="session_inheriting_mapped_model",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithNullableOwner,
+        "SessionWithNullableOwner.user_id must not be nullable.",
+        id="nullable_owner",
+    ),
+    pytest.param(
+        OwnerUser,
+        SessionWithPartialOwnerIndex,
+        "SessionWithPartialOwnerIndex.user_id must have an index without a WHERE condition: a "
+        "partial index serves only the queries that repeat it.",
+        id="partial_owner_index_only",
+    ),
 ]
 
 OWNER_USER_NAMES = ModelNames("id", "user_id")
@@ -250,6 +324,7 @@ OWN_TABLE_ARGS_SESSIONS = [
     pytest.param(SessionWithExtraExpressionIndex, id="extra_expression_index"),
     pytest.param(SessionWithNamedIndex, id="index_naming_column"),
     pytest.param(SessionWithCompositeIndex, id="composite_index_starting_with_owner"),
+    pytest.param(SessionWithPartialAndFullOwnerIndexes, id="partial_index_beside_full_one"),
 ]
 
 SHAPES = [

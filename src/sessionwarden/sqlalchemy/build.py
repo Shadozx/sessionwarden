@@ -100,6 +100,12 @@ def inspect_models(user_model: type[Any], session_model: type[Any]) -> ModelName
     user_mapper = _mapper_of(user_model)
     session_mapper = _mapper_of(session_model)
 
+    # The stores lock, update and delete the rows of one table each; a model that inherits
+    # another mapped model spreads its fields, or shares its table, with that model
+    for model, mapper in ((user_model, user_mapper), (session_model, session_mapper)):
+        if mapper.inherits is not None:
+            raise ValueError(f"{model.__name__} must not inherit another mapped model.")
+
     if len(user_mapper.primary_key) != 1:
         raise ValueError(f"{user_model.__name__} must have a single-column primary key.")
     (user_key_column,) = user_mapper.primary_key
@@ -123,17 +129,30 @@ def inspect_models(user_model: type[Any], session_model: type[Any]) -> ModelName
         )
     (owner_column,) = owner_columns
 
+    # A session with no owner would match no query of the service and never be cleaned up
+    if owner_column.nullable:
+        raise ValueError(f"{session_model.__name__}.{owner_column.key} must not be nullable.")
+
     # Every session query filters by the owner, so without an index each login, session list
     # and revocation would read the whole table. Only an index that starts with the owner
     # column serves that filter; expressions holds every element in order, an index on an
     # expression included, where columns would skip the expression.
-    if not any(
-        index.expressions and index.expressions[0] is owner_column
+    owner_indexes = [
+        index
         for index in session_table.indexes
-    ):
+        if index.expressions and index.expressions[0] is owner_column
+    ]
+    if not owner_indexes:
         raise ValueError(
             f"{session_model.__name__}.{owner_column.key} must be indexed: declare it with "
             "index=True."
+        )
+    # A partial index serves only the queries that repeat its condition, and the session
+    # queries do not
+    if all(index.dialect_kwargs.get("postgresql_where") is not None for index in owner_indexes):
+        raise ValueError(
+            f"{session_model.__name__}.{owner_column.key} must have an index without a WHERE "
+            "condition: a partial index serves only the queries that repeat it."
         )
 
     # Matched by its expression, as a naming convention may rename it

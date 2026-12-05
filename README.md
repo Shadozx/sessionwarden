@@ -155,10 +155,13 @@ with `Any` in their place.
 `build_auth_service` checks the models on its first call and raises `ValueError`, naming the
 model and the field, if:
 - a model does not inherit its mixin or is not mapped;
+- a model inherits another mapped model (joined- or single-table inheritance);
 - the user key is not a single column;
 - the session has no foreign key to the user key, or more than one;
 - a foreign key of the session table cannot be resolved;
-- no index on the session table starts with the owner column;
+- the owner column is nullable;
+- no index on the session table starts with the owner column, or every such index is partial
+  (has a `postgresql_where`);
 - the session model has lost the check constraint of `UserSessionMixin`;
 - the database session expires on commit.
 
@@ -367,7 +370,10 @@ The library works as described only where each of these holds:
   not in every possible interleaving.
 - **The service comes from `build_auth_service`.** An `AuthService` built by hand skips the model
   checks and the `expire_on_commit=False` check.
-- **No joined-table inheritance** for the user or session model.
+- **No mapped inheritance** for the user or session model: each maps a table of its own, which
+  `build_auth_service` checks. The application may still subclass them for its own needs, as
+  long as it passes the base models to `build_auth_service`: a session subclass would narrow
+  every query to its own rows, so "sign out everywhere" would miss the other sessions.
 - **Synchronized clocks (NTP)** on the servers that issue and check tokens: `iat` is checked
   without leeway, so a token from a server whose clock runs ahead is rejected as not yet valid.
 
