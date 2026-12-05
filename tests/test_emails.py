@@ -4,8 +4,8 @@ import hmac
 import pytest
 
 from sessionwarden.emails import (
-    EMAIL_MAX_LENGTH,
     FINGERPRINT_HEX_LENGTH,
+    MAX_EMAIL_LENGTH,
     fingerprint_email,
     is_supported_email,
     normalize_email,
@@ -14,7 +14,7 @@ from sessionwarden.emails import (
 NORMALIZED_EMAIL = "user@example.com"
 EMAIL_DOMAIN = "@example.com"
 # Fills the users.email column exactly
-LONGEST_EMAIL = "a" * (EMAIL_MAX_LENGTH - len(EMAIL_DOMAIN)) + EMAIL_DOMAIN
+LONGEST_EMAIL = "a" * (MAX_EMAIL_LENGTH - len(EMAIL_DOMAIN)) + EMAIL_DOMAIN
 PADDED_EMAIL = f" \t{NORMALIZED_EMAIL}\n "
 MIXED_CASE_EMAIL = "User@Example.COM"
 NON_ASCII_MIXED_CASE_EMAIL = "Üser@Example.COM"
@@ -86,7 +86,7 @@ class TestIsSupportedEmail:
         assert is_supported_email(email) is False
 
     def test_is_supported_email_address_as_long_as_column_returns_true(self):
-        assert len(LONGEST_EMAIL) == EMAIL_MAX_LENGTH
+        assert len(LONGEST_EMAIL) == MAX_EMAIL_LENGTH
         assert is_supported_email(LONGEST_EMAIL) is True
 
     def test_is_supported_email_address_longer_than_column_returns_false(self):

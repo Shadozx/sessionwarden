@@ -29,7 +29,7 @@ SessionT = TypeVar("SessionT")
 KeyT = TypeVar("KeyT")
 
 # The session table stores at most this many characters of the client's User-Agent header
-USER_AGENT_MAX_LENGTH = 512
+MAX_USER_AGENT_LENGTH = 512
 
 
 class PasswordFields(Protocol):

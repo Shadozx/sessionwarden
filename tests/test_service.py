@@ -9,7 +9,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from sessionwarden.config import AuthConfig
-from sessionwarden.emails import EMAIL_MAX_LENGTH, fingerprint_email
+from sessionwarden.emails import MAX_EMAIL_LENGTH, fingerprint_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthServiceBusy,
@@ -24,7 +24,7 @@ from sessionwarden.errors import (
     UserNotFound,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
-from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
+from sessionwarden.protocols import MAX_USER_AGENT_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION, MIN_REFRESHED_SESSION_LIFETIME
 from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
@@ -112,7 +112,7 @@ UNSUPPORTED_EMAILS = [
     # The Kelvin sign, which lower-casing would turn into the ASCII "k" of kate@example.com
     pytest.param("Kate@example.com", id="kelvin_sign"),
     # The right shape, but longer than the column could hold
-    pytest.param("u" * EMAIL_MAX_LENGTH + "@example.com", id="longer_than_column"),
+    pytest.param("u" * MAX_EMAIL_LENGTH + "@example.com", id="longer_than_column"),
 ]
 UNSUPPORTED_EMAIL_LOG = {
     "event": "user_authenticate_rejected_unsupported_email",
@@ -292,7 +292,7 @@ class TestStartSession:
         session_store: FakeSessionStore,
         user: FakeUser,
     ):
-        truncated_user_agent = "a" * USER_AGENT_MAX_LENGTH
+        truncated_user_agent = "a" * MAX_USER_AGENT_LENGTH
 
         await service.start_session(user, user_agent=f"{truncated_user_agent}b")
 
@@ -359,7 +359,7 @@ class TestStartSession:
     ):
         # Cut before it is checked: what is past the column size is never stored, so it does
         # not matter what it holds
-        longest_user_agent = "a" * USER_AGENT_MAX_LENGTH
+        longest_user_agent = "a" * MAX_USER_AGENT_LENGTH
 
         with capture_logs() as logs:
             await service.start_session(user, user_agent=f"{longest_user_agent}\x00")

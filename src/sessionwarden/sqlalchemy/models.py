@@ -12,12 +12,12 @@ from typing import Any
 from sqlalchemy import CheckConstraint, DateTime, Enum, String
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column, validates
 
-from sessionwarden.emails import EMAIL_MAX_LENGTH, is_supported_email, normalize_email
+from sessionwarden.emails import MAX_EMAIL_LENGTH, is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
-from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
+from sessionwarden.protocols import MAX_USER_AGENT_LENGTH
 from sessionwarden.rules import INITIAL_PASSWORD_VERSION, INITIAL_REFRESH_GENERATION
 
-HASHED_PASSWORD_MAX_LENGTH = 255
+MAX_HASHED_PASSWORD_LENGTH = 255
 # A SHA-256 hex digest
 REFRESH_TOKEN_HASH_LENGTH = 64
 
@@ -41,9 +41,9 @@ def utc_now() -> datetime:
 
 
 class UserAuthMixin:
-    email: Mapped[str] = mapped_column(String(EMAIL_MAX_LENGTH), unique=True)
+    email: Mapped[str] = mapped_column(String(MAX_EMAIL_LENGTH), unique=True)
 
-    hashed_password: Mapped[str] = mapped_column(String(HASHED_PASSWORD_MAX_LENGTH))
+    hashed_password: Mapped[str] = mapped_column(String(MAX_HASHED_PASSWORD_LENGTH))
 
     password_changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -83,7 +83,7 @@ class UserSessionMixin:
 
     rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    user_agent: Mapped[str | None] = mapped_column(String(USER_AGENT_MAX_LENGTH))
+    user_agent: Mapped[str | None] = mapped_column(String(MAX_USER_AGENT_LENGTH))
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

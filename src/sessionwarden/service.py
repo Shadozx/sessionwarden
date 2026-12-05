@@ -32,7 +32,7 @@ from sessionwarden.passwords import (
     password_length,
 )
 from sessionwarden.protocols import (
-    USER_AGENT_MAX_LENGTH,
+    MAX_USER_AGENT_LENGTH,
     KeyT,
     PasswordHasher,
     SessionFields,
@@ -80,7 +80,7 @@ def _storable_user_agent(user_agent: str | None) -> str | None:
     if user_agent is None:
         return None
 
-    cut = user_agent[:USER_AGENT_MAX_LENGTH]
+    cut = user_agent[:MAX_USER_AGENT_LENGTH]
 
     return cut if cut.isascii() and cut.isprintable() else None
 

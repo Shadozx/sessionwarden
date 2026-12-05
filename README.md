@@ -295,11 +295,18 @@ field. The same rules are public, so the schema and the service cannot disagree:
 |---|---|
 | `normalize_email(email)` | the form an address is stored and looked up in |
 | `is_supported_email(email)` | whether that form fits what the users table stores |
+| `MAX_EMAIL_LENGTH` | the longest address the users table stores (255) |
 | `password_length(password)` | the length the password limits apply to, after normalization |
-| `MAX_PASSWORD_LENGTH` | the longest password the library accepts |
-| `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for; `ValueError` past 4096 characters, which no password can be, so a schema that checks characters before the length never scans a long string |
+| `MAX_PASSWORD_LENGTH` | the longest password the library accepts (128) |
+| `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION` | the longest string worth normalizing (4096): anything longer is too long a password either way |
+| `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for; `ValueError` past `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION`, so a schema that checks characters before the length never scans a long string |
 
-The shortest password is the application's own `AuthConfig.min_password_length`.
+The shortest password is the application's own `AuthConfig.min_password_length`, never less
+than `MIN_PASSWORD_LENGTH_FLOOR` (15).
+
+The limits of `AuthConfig` are public too, so the application's own settings can check them and
+point an error at the setting: `MIN_ACCESS_TOKEN_TTL` (1 second) for `access_token_ttl` and
+`MAX_REFRESH_REUSE_GRACE` (5 minutes) for `refresh_reuse_grace`.
 
 ## Schema
 
@@ -431,8 +438,8 @@ version.
 default, and never less: the library has no second factor, and NIST SP 800-63B asks 15 of a
 password alone) and at most `MAX_PASSWORD_LENGTH` (128), counted after normalization. A
 password being checked meets only the maximum, so raising the minimum later locks no one out.
-A string longer than 4096 characters is too long without being normalized, so a huge request
-body never holds up the event loop.
+A string longer than `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION` (4096) is too long without
+being normalized, so a huge request body never holds up the event loop.
 
 **Argon2.** Argon2id, with the RFC 9106 "low memory" parameters by default: `time_cost=3`,
 `memory_cost_kib=65536` (64 MiB), `parallelism=4`. The lowest allowed are the OWASP minimum:
@@ -545,7 +552,7 @@ logs:
   its row lock, each holding a connection of the pool, so the database session also gets a
   `lock_timeout`.
 - **Size limits** on the request body, and length limits in the schemas: an email address fits
-  255 characters, a refresh token 256, a password `MAX_PASSWORD_LENGTH`. The service turns longer
+  `MAX_EMAIL_LENGTH`, a refresh token `MAX_REFRESH_TOKEN_LENGTH`, a password `MAX_PASSWORD_LENGTH`. The service turns longer
   input down too, but only after the request has been read and parsed.
 - **Explicit response schemas.** `resolve_access_token` returns the `User` model with its
   `hashed_password`, and `get_user_sessions` returns session rows with their refresh token

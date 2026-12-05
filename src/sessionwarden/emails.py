@@ -4,7 +4,7 @@ import re
 
 FINGERPRINT_HEX_LENGTH = 16
 # The size of users.email; an address any longer could be neither stored nor looked up
-EMAIL_MAX_LENGTH = 255
+MAX_EMAIL_LENGTH = 255
 
 # Shape of an address as stored in users.email: ASCII only, already lower-cased.
 # The local part allows the RFC 5322 atext set, so it never rejects an ASCII
@@ -34,7 +34,7 @@ def is_supported_email(email: str) -> bool:
     checked first, so the pattern never scans a long string.
     """
 
-    return len(email) <= EMAIL_MAX_LENGTH and STORED_EMAIL_PATTERN.fullmatch(email) is not None
+    return len(email) <= MAX_EMAIL_LENGTH and STORED_EMAIL_PATTERN.fullmatch(email) is not None
 
 
 # Keyed, because emails have little entropy: a plain hash is reversed with a list of known addresses.
