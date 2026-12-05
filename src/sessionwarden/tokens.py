@@ -19,6 +19,9 @@ from sessionwarden.errors import InvalidToken
 
 # Every claim create_access_token writes; a token without one of them was not issued here
 ACCESS_TOKEN_REQUIRED_CLAIMS = ("sub", "sid", "exp", "iat", "iss", "aud")
+# A token this library issues is a few hundred characters, more only with a long issuer or
+# audience; anything far longer is turned down before PyJWT decodes and parses it
+MAX_ACCESS_TOKEN_LENGTH = 8192
 
 REFRESH_TOKEN_PART_COUNT = 3
 # A token this library issues is 145 characters; anything far longer is not one of its tokens
@@ -111,6 +114,8 @@ class TokenCodec:
         writes nbf, but a token that has it is held to it.
         """
 
+        if len(token) > MAX_ACCESS_TOKEN_LENGTH:
+            raise InvalidToken
         # A JWT is ASCII only; PyJWT would fail to encode anything else, a lone surrogate among it
         if not token.isascii():
             raise InvalidToken

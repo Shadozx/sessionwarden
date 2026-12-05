@@ -6,11 +6,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 
 from sessionwarden.config import AuthConfig
 from sessionwarden.errors import InvalidToken
 from sessionwarden.tokens import (
+    MAX_ACCESS_TOKEN_LENGTH,
     MAX_REFRESH_TOKEN_LENGTH,
     ParsedRefreshToken,
     TokenCodec,
@@ -486,6 +488,33 @@ class TestTokenCodec:
         ):
             with pytest.raises(InvalidToken):
                 codec.decode_access_token(token, now=NOW)
+
+        @pytest.mark.parametrize(
+            ("length", "expected_decoded"),
+            [
+                pytest.param(MAX_ACCESS_TOKEN_LENGTH, True, id="at_limit"),
+                pytest.param(MAX_ACCESS_TOKEN_LENGTH + 1, False, id="past_limit"),
+            ],
+        )
+        def test_decode_access_token_long_token_reaches_pyjwt_only_within_limit(
+            self,
+            codec: TokenCodec,
+            monkeypatch: pytest.MonkeyPatch,
+            length: int,
+            expected_decoded: bool,
+        ):
+            decoded: list[str] = []
+
+            def record_decode(token: str, *args: object, **kwargs: object) -> dict[str, Any]:
+                decoded.append(token)
+                raise jwt.DecodeError("not a token")
+
+            monkeypatch.setattr(jwt, "decode", record_decode)
+
+            with pytest.raises(InvalidToken):
+                codec.decode_access_token("t" * length, now=NOW)
+
+            assert bool(decoded) is expected_decoded
 
         def test_decode_access_token_expired_raises_invalid_token(
             self, codec: TokenCodec, session_id: UUID

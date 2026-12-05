@@ -552,7 +552,9 @@ logs:
   its row lock, each holding a connection of the pool, so the database session also gets a
   `lock_timeout`.
 - **Size limits** on the request body, and length limits in the schemas: an email address fits
-  `MAX_EMAIL_LENGTH`, a refresh token `MAX_REFRESH_TOKEN_LENGTH`, a password `MAX_PASSWORD_LENGTH`. The service turns longer
+  `MAX_EMAIL_LENGTH`, a refresh token `MAX_REFRESH_TOKEN_LENGTH`, a password `MAX_PASSWORD_LENGTH`;
+  the server's limit on header size covers the access token, which the service turns down past
+  `MAX_ACCESS_TOKEN_LENGTH`. The service turns longer
   input down too, but only after the request has been read and parsed.
 - **Explicit response schemas.** `resolve_access_token` returns the `User` model with its
   `hashed_password`, and `get_user_sessions` returns session rows with their refresh token

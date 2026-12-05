@@ -40,9 +40,10 @@ from sessionwarden.passwords import (
     password_length,
 )
 from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
-from sessionwarden.tokens import MAX_REFRESH_TOKEN_LENGTH, TokenPair
+from sessionwarden.tokens import MAX_ACCESS_TOKEN_LENGTH, MAX_REFRESH_TOKEN_LENGTH, TokenPair
 
 __all__ = [
+    "MAX_ACCESS_TOKEN_LENGTH",
     "MAX_EMAIL_LENGTH",
     "MAX_PASSWORD_LENGTH",
     "MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION",
