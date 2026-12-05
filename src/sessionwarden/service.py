@@ -654,7 +654,12 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         user_session = await self._session_store.get_by_id_for_update(session_id)
         # Read after the lock, so a request that waited for it sees the time it actually acts at
         now = self._now()
-        if user_session is None or not self._is_refreshable(user_session, session_id, now=now):
+        if user_session is None:
+            # Deleted while this request waited for the lock: expired and cleaned up by a login,
+            # or gone with its user
+            self._log_session_not_found(session_id)
+            return None
+        if not self._is_refreshable(user_session, session_id, now=now):
             return None
 
         fields = session_fields(user_session)
@@ -748,7 +753,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         """Whether the session can still be refreshed; logs the reason when it cannot."""
 
         if user_session is None:
-            logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
+            self._log_session_not_found(session_id)
             return False
 
         fields = session_fields(user_session)
@@ -766,6 +771,10 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             return False
 
         return True
+
+    @staticmethod
+    def _log_session_not_found(session_id: UUID) -> None:
+        logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of

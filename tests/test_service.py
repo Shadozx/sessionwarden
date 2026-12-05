@@ -1189,6 +1189,32 @@ class TestRefresh:
 
         assert session_store.updated == []
 
+    async def test_refresh_session_deleted_while_waiting_for_lock_logs_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        active_session: FakeUserSession,
+    ):
+        # As a login's clean-up of expired sessions that won the lock
+        def delete_session(session_id: UUID) -> None:
+            del session_store.sessions[session_id]
+
+        session_store.on_lock = delete_session
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_not_found",
+                "session_id": str(active_session.id),
+                "log_level": "warning",
+            }
+        ]
+        assert session_store.locked_ids == [active_session.id]
+        assert session_store.updated == []
+
     @pytest.mark.parametrize(
         "elapsed_since_expiration",
         [pytest.param(ONE_DAY, id="expired"), pytest.param(timedelta(0), id="expiring_now")],
@@ -1457,6 +1483,32 @@ class TestLogout:
         assert active_session.revoked_reason == SessionRevocationReason.PASSWORD_CHANGED
         # The lock was taken, so the commit is what releases it
         assert session_store.locked_ids == [active_session.id]
+        assert session_store.updated == []
+        assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
+
+    async def test_logout_session_deleted_while_waiting_for_lock_logs_not_found(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+    ):
+        # As a login's clean-up of expired sessions that won the lock
+        def delete_session(session_id: UUID) -> None:
+            del session_store.sessions[session_id]
+
+        session_store.on_lock = delete_session
+
+        with capture_logs() as logs:
+            await service.logout(refresh_token_for(active_session))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_not_found",
+                "session_id": str(active_session.id),
+                "log_level": "warning",
+            }
+        ]
         assert session_store.updated == []
         assert unit_of_work.commits == IGNORED_LOGOUT_COMMIT_COUNT
 
