@@ -114,6 +114,9 @@ def _rolls_back_on_error(
 
 # One page is one query; an application may set a lower limit of its own
 MAX_SESSION_PAGE_LIMIT = 500
+# Far more sessions than one user has, so a larger offset can only be junk. Without a bound,
+# an offset past what Postgres takes as a bigint fails in the driver as a database error.
+MAX_SESSION_PAGE_OFFSET = 10_000
 
 
 @dataclass(frozen=True)
@@ -514,6 +517,8 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             raise ValueError(f"limit must not exceed {MAX_SESSION_PAGE_LIMIT}.")
         if offset < 0:
             raise ValueError("offset must not be negative.")
+        if offset > MAX_SESSION_PAGE_OFFSET:
+            raise ValueError(f"offset must not exceed {MAX_SESSION_PAGE_OFFSET}.")
 
         # One row past the page tells whether another page follows, without a count query
         rows = await self._session_store.get_active_by_user(

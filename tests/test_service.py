@@ -26,7 +26,12 @@ from sessionwarden.errors import (
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import MAX_USER_AGENT_LENGTH
 from sessionwarden.rules import INITIAL_REFRESH_GENERATION, MIN_REFRESHED_SESSION_LIFETIME
-from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
+from sessionwarden.service import (
+    MAX_SESSION_PAGE_LIMIT,
+    MAX_SESSION_PAGE_OFFSET,
+    AuthService,
+    SessionPage,
+)
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 from tests.fakes import (
     FakeClock,
@@ -2128,6 +2133,8 @@ SESSION_PAGE_LIMIT = 2
 # The same as the Query(le=500) of the endpoints the service was extracted from, so their
 # responses stay the same
 EXPECTED_MAX_SESSION_PAGE_LIMIT = 500
+# An application's schema bounds the offset with it, so a change shows in its responses
+EXPECTED_MAX_SESSION_PAGE_OFFSET = 10_000
 
 
 async def add_sessions_by_recency(
@@ -2220,6 +2227,12 @@ class TestGetUserSessions:
                 id="limit_above_max",
             ),
             pytest.param(1, -1, "offset must not be negative.", id="negative_offset"),
+            pytest.param(
+                1,
+                MAX_SESSION_PAGE_OFFSET + 1,
+                f"offset must not exceed {MAX_SESSION_PAGE_OFFSET}.",
+                id="offset_above_max",
+            ),
         ],
     )
     async def test_get_user_sessions_invalid_page_raises_value_error(
@@ -2247,6 +2260,24 @@ class TestGetUserSessions:
 
     def test_get_user_sessions_max_limit_equals_documented_value(self):
         assert MAX_SESSION_PAGE_LIMIT == EXPECTED_MAX_SESSION_PAGE_LIMIT
+
+    async def test_get_user_sessions_max_offset_returns_page(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+    ):
+        await add_sessions_by_recency(session_store, SESSION_PAGE_LIMIT)
+
+        page = await service.get_user_sessions(
+            USER_KEY, limit=SESSION_PAGE_LIMIT, offset=MAX_SESSION_PAGE_OFFSET
+        )
+
+        assert page == SessionPage(
+            items=[], limit=SESSION_PAGE_LIMIT, offset=MAX_SESSION_PAGE_OFFSET, has_more=False
+        )
+
+    def test_get_user_sessions_max_offset_equals_documented_value(self):
+        assert MAX_SESSION_PAGE_OFFSET == EXPECTED_MAX_SESSION_PAGE_OFFSET
 
 
 class TestRevokeSession:

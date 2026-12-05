@@ -39,7 +39,12 @@ from sessionwarden.passwords import (
     normalize_password,
     password_length,
 )
-from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
+from sessionwarden.service import (
+    MAX_SESSION_PAGE_LIMIT,
+    MAX_SESSION_PAGE_OFFSET,
+    AuthService,
+    SessionPage,
+)
 from sessionwarden.tokens import MAX_ACCESS_TOKEN_LENGTH, MAX_REFRESH_TOKEN_LENGTH, TokenPair
 
 __all__ = [
@@ -50,6 +55,7 @@ __all__ = [
     "MAX_REFRESH_REUSE_GRACE",
     "MAX_REFRESH_TOKEN_LENGTH",
     "MAX_SESSION_PAGE_LIMIT",
+    "MAX_SESSION_PAGE_OFFSET",
     "MIN_ACCESS_TOKEN_TTL",
     "MIN_PASSWORD_LENGTH_FLOOR",
     "Argon2Hasher",

@@ -307,6 +307,8 @@ field. The same rules are public, so the schema and the service cannot disagree:
 | `MAX_PASSWORD_LENGTH` | the longest password the library accepts (128) |
 | `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION` | the longest string worth normalizing (4096): anything longer is too long a password either way |
 | `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for; `ValueError` past `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION`, so a schema that checks characters before the length never scans a long string |
+| `MAX_SESSION_PAGE_LIMIT` | the largest `limit` of `get_user_sessions` (500) |
+| `MAX_SESSION_PAGE_OFFSET` | the largest `offset` of `get_user_sessions` (10 000), far more sessions than one user has |
 
 The shortest password is the application's own `AuthConfig.min_password_length`, never less
 than `MIN_PASSWORD_LENGTH_FLOOR` (15).
