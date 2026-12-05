@@ -8,6 +8,7 @@ import pytest
 from sessionwarden.config import (
     FORBIDDEN_SECRETS,
     MAX_REFRESH_REUSE_GRACE,
+    MIN_ACCESS_TOKEN_TTL,
     MIN_PASSWORD_LENGTH_FLOOR,
     MIN_SECRET_LENGTH,
     AuthConfig,
@@ -236,6 +237,20 @@ class TestLifetimeFields:
     def test_lifetime_field_zero_raises_value_error(self, field_name: str):
         with pytest.raises(ValueError, match=exact_message(f"{field_name} must be positive.")):
             make_config(**{field_name: timedelta(0)})
+
+    def test_access_token_ttl_one_second_accepted(self):
+        # The grace may not outlast the access token, so it is cut to the same second
+        config = make_config(
+            access_token_ttl=MIN_ACCESS_TOKEN_TTL, refresh_reuse_grace=MIN_ACCESS_TOKEN_TTL
+        )
+
+        assert config.access_token_ttl == MIN_ACCESS_TOKEN_TTL
+
+    def test_access_token_ttl_below_one_second_raises_value_error(self):
+        message = "access_token_ttl must be at least 1 second."
+
+        with pytest.raises(ValueError, match=exact_message(message)):
+            make_config(access_token_ttl=MIN_ACCESS_TOKEN_TTL - timedelta(microseconds=1))
 
     def test_refresh_reuse_grace_zero_accepted(self):
         no_grace = timedelta(0)

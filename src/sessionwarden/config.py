@@ -24,6 +24,10 @@ MIN_PASSWORD_LENGTH_FLOOR = 15
 
 LIFETIME_FIELD_NAMES = ("access_token_ttl", "session_idle_ttl", "session_max_ttl")
 
+# Token times are checked in whole seconds, so an access token shorter than this could be
+# expired as it is issued, and the client would refresh on every request
+MIN_ACCESS_TOKEN_TTL = timedelta(seconds=1)
+
 # The grace window only covers the retry of a refresh whose answer was lost, which takes seconds,
 # or a few minutes for a mobile app paused in the background. A cap of its own, whatever the
 # access token lifetime, keeps a configuration from turning reuse detection off.
@@ -92,6 +96,8 @@ class AuthConfig:
         for name in LIFETIME_FIELD_NAMES:
             if getattr(self, name) <= timedelta(0):
                 raise ValueError(f"{name} must be positive.")
+        if self.access_token_ttl < MIN_ACCESS_TOKEN_TTL:
+            raise ValueError("access_token_ttl must be at least 1 second.")
         if self.refresh_reuse_grace < timedelta(0):
             raise ValueError("refresh_reuse_grace must not be negative.")
         # Within the window an old token passes without reuse detection, so a long window turns
