@@ -34,8 +34,8 @@ async def engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
 
     yield engine
 
-    # Both shapes share the sessionrevocationreason type, which neither metadata can drop
-    # while the other's tables use it. Safe only because the database is the container's:
+    # The shapes share the sessionrevocationreason type, which no metadata can drop while
+    # another's tables use it. Safe only because the database is the container's:
     # never point postgres_url at a database of any other use.
     async with engine.begin() as connection:
         # Local to this transaction: a session left open by a cancelled call fails the

@@ -12,7 +12,7 @@ import sessionwarden.sqlalchemy.build as build_module
 from sessionwarden.config import AuthConfig
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.passwords import Argon2Hasher
-from sessionwarden.service import AuthService
+from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService
 from sessionwarden.sqlalchemy import (
     UserAuthMixin,
     UserSessionMixin,
@@ -21,7 +21,15 @@ from sessionwarden.sqlalchemy import (
 )
 from sessionwarden.sqlalchemy.build import ModelNames, inspect_models
 from sessionwarden.tokens import parse_refresh_token
-from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession, UuidKeyUser, UuidKeyUserSession
+from tests.sqlalchemy.models import (
+    IntKeyUser,
+    IntKeyUserSession,
+    JoinedLoadUser,
+    JoinedLoadUserSession,
+    MemberNote,
+    UuidKeyUser,
+    UuidKeyUserSession,
+)
 
 CONFIG = AuthConfig(
     secret_key="test-secret-key-that-is-long-enough-for-build",
@@ -33,10 +41,17 @@ CONFIG = AuthConfig(
 )
 EMAIL = "user@example.com"
 PASSWORD = "correct-horse-battery"
+NEW_PASSWORD = "staple-battery-horse"
 USERNAME = "user"
 USER_AGENT = "build-test-agent"
 # Postgres text cannot hold NUL, and UTF-8 cannot encode a lone surrogate
 UNSTORABLE_USER_AGENT = "build\x00test\ud800agent"
+# More than one, so the joined collection yields several rows for one user
+MEMBER_NOTE_COUNT = 2
+SESSION_COUNT = 2
+# Smaller than SESSION_COUNT, so a page is followed by another
+SESSION_PAGE_LIMIT = 1
+FIRST_PAGE_OFFSET = 0
 
 
 class BrokenBase(DeclarativeBase):
@@ -330,6 +345,9 @@ OWN_TABLE_ARGS_SESSIONS = [
 SHAPES = [
     pytest.param(IntKeyUser, IntKeyUserSession, ModelNames("id", "user_id"), id="int_key"),
     pytest.param(UuidKeyUser, UuidKeyUserSession, ModelNames("pk", "owner_pk"), id="uuid_key"),
+    pytest.param(
+        JoinedLoadUser, JoinedLoadUserSession, ModelNames("id", "member_id"), id="joined_load"
+    ),
 ]
 
 
@@ -355,6 +373,13 @@ def auth_for_int_key(
 def make_user(user_model: type[Any], hashed_password: str) -> Any:
     if user_model is IntKeyUser:
         return IntKeyUser(email=EMAIL, username=USERNAME, hashed_password=hashed_password)
+    if user_model is JoinedLoadUser:
+        # No profile, so the outer join to it finds no row
+        return JoinedLoadUser(
+            email=EMAIL,
+            hashed_password=hashed_password,
+            notes=[MemberNote() for _ in range(MEMBER_NOTE_COUNT)],
+        )
     return UuidKeyUser(email=EMAIL, hashed_password=hashed_password)
 
 
@@ -469,6 +494,38 @@ class TestBuildAuthService:
             select(session_model.revoked_reason).where(session_model.id == user_session.id)
         )
         assert stored_reason == SessionRevocationReason.LOGOUT
+
+    # Every shape goes from login to logout above; this covers the other queries on the shape
+    # with joined relationships
+    async def test_build_auth_service_joined_load_models_serve_session_list_and_password_change(
+        self, db_session: AsyncSession, password_hasher: Argon2Hasher
+    ):
+        auth = build_auth_service(
+            db_session,
+            user_model=JoinedLoadUser,
+            session_model=JoinedLoadUserSession,
+            config=CONFIG,
+            password_hasher=password_hasher,
+        )
+        user = make_user(JoinedLoadUser, await auth.hash_new_password(PASSWORD))
+        db_session.add(user)
+        await db_session.commit()
+        for _ in range(SESSION_COUNT):
+            await auth.authenticate(EMAIL, PASSWORD, user_agent=USER_AGENT)
+
+        page = await auth.get_user_sessions(
+            user.id, limit=SESSION_PAGE_LIMIT, offset=FIRST_PAGE_OFFSET
+        )
+        await auth.change_password(user.id, current_password=PASSWORD, new_password=NEW_PASSWORD)
+
+        # The rows of the notes take no place on the page
+        assert len(page.items) == SESSION_PAGE_LIMIT
+        assert page.has_more
+        after_change = await auth.get_user_sessions(
+            user.id, limit=MAX_SESSION_PAGE_LIMIT, offset=FIRST_PAGE_OFFSET
+        )
+        assert after_change.items == []
+        assert len(user.notes) == MEMBER_NOTE_COUNT
 
     async def test_build_auth_service_unstorable_user_agent_stores_none(
         self, db_session: AsyncSession, password_hasher: Argon2Hasher

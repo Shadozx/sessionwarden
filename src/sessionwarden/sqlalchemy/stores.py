@@ -4,6 +4,12 @@ The stores implement the protocols of sessionwarden.protocols with the SQL the l
 extracted with. They take the attribute names of the user key and of the session's
 link to it, so they rely on no particular names. The application never builds them itself:
 build_auth_service does.
+
+The models may carry relationships of the application's own, eager loaded with
+lazy="joined" too. Every query that returns models calls unique(): a joined collection
+yields a row per element, which SQLAlchemy refuses to return without it. The locking queries
+lock only the store's own table: Postgres refuses FOR UPDATE on the nullable side of an outer
+join, and an inner join would lock the joined rows as well.
 """
 
 from collections.abc import Sequence
@@ -36,14 +42,14 @@ class SqlAlchemyUserStore(Generic[UserModelT]):
             select(self._user_model).where(self._key_column == key)
         )
 
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     async def get_by_email(self, email: str) -> UserModelT | None:
         result = await self._db_session.execute(
             select(self._user_model).where(self._user_model.email == email)
         )
 
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     async def get_by_key_for_update(self, key: Any) -> UserModelT | None:
         # populate_existing overwrites a user already loaded in the session with the locked
@@ -51,11 +57,11 @@ class SqlAlchemyUserStore(Generic[UserModelT]):
         result = await self._db_session.execute(
             select(self._user_model)
             .where(self._key_column == key)
-            .with_for_update()
+            .with_for_update(of=self._user_model)
             .execution_options(populate_existing=True)
         )
 
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     async def update(self, user: UserModelT) -> None:
         # Flushed here, so a database error comes from the store rather than from a commit
@@ -132,18 +138,18 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
             select(self._session_model).where(self._session_model.id == session_id)
         )
 
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     async def get_by_id_for_update(self, session_id: UUID) -> SessionModelT | None:
         # Locks last until the service commits or the request's cleanup rolls back
         result = await self._db_session.execute(
             select(self._session_model)
             .where(self._session_model.id == session_id)
-            .with_for_update()
+            .with_for_update(of=self._session_model)
             .execution_options(populate_existing=True)
         )
 
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     async def get_active_with_user(
         self, session_id: UUID, now: datetime
@@ -156,7 +162,7 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
             .where(self._session_model.expires_at > now)
         )
         # Unpacked as it is: SQLAlchemy 2.1 types a row's columns and deprecates tuples()
-        row = result.one_or_none()
+        row = result.unique().one_or_none()
         if row is None:
             return None
 
@@ -177,7 +183,7 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
             .offset(offset)
         )
 
-        return list(result.scalars().all())
+        return list(result.unique().scalars().all())
 
     async def revoke_active(
         self, user_key: Any, *, now: datetime, reason: SessionRevocationReason

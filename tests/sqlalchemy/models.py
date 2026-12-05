@@ -1,18 +1,21 @@
-"""Two application shapes the SQLAlchemy layer must serve alike.
+"""Three application shapes the SQLAlchemy layer must serve alike.
 
 The first mirrors the application the library was extracted from: an integer key named id and
 a session link named user_id. The second uses a UUID key named pk and a link named owner_pk,
 both stored in columns named account_id, so the tests show the library relies on neither the
 names nor the type, and that it uses attribute names where they differ from column names. Its
 session model declares __table_args__ of its own, with an index that starts with the owner
-column and the mixin's check listed again. Each shape has a metadata of its own.
+column and the mixin's check listed again. The third carries relationships of its own, all
+loaded with lazy="joined": an optional profile and a collection of notes on the user, and the
+user on the session through an inner join, which reaches both. Each shape has a metadata of
+its own.
 """
 
 import uuid
 from typing import TYPE_CHECKING
 
 from sqlalchemy import ForeignKey, Index, String
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from sessionwarden.sqlalchemy import UserAuthMixin, UserSessionMixin, revoked_reason_check
 
@@ -56,7 +59,42 @@ class UuidKeyUserSession(UuidKeyBase, UserSessionMixin):
     )
 
 
-MODEL_BASES = (IntKeyBase, UuidKeyBase)
+class JoinedLoadBase(DeclarativeBase):
+    pass
+
+
+class JoinedLoadUser(JoinedLoadBase, UserAuthMixin):
+    __tablename__ = "members"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile: Mapped["MemberProfile | None"] = relationship(lazy="joined")
+    notes: Mapped[list["MemberNote"]] = relationship(lazy="joined")
+
+
+class MemberProfile(JoinedLoadBase):
+    __tablename__ = "member_profiles"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    member_id: Mapped[int] = mapped_column(
+        ForeignKey("members.id", ondelete="CASCADE"), unique=True
+    )
+
+
+class MemberNote(JoinedLoadBase):
+    __tablename__ = "member_notes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"))
+
+
+class JoinedLoadUserSession(JoinedLoadBase, UserSessionMixin):
+    __tablename__ = "member_sessions"
+
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"), index=True)
+    member: Mapped[JoinedLoadUser] = relationship(lazy="joined", innerjoin=True)
+
+
+MODEL_BASES = (IntKeyBase, UuidKeyBase, JoinedLoadBase)
 
 
 if TYPE_CHECKING:

@@ -69,6 +69,10 @@ The library finds the user key and the session's link to the user through SQLAlc
 requires neither `id` nor `user_id` as names. Migrations stay with the application; the
 columns the mixins add are listed under [Schema](#schema).
 
+The models may carry relationships of the application's own, with any loading strategy,
+`lazy="joined"` and joined collections included. The library's row locks take only the rows of
+its own tables, never the rows such joins bring in.
+
 `UserSessionMixin` declares `__table_args__` for its check constraint. A session model that
 declares its own `__table_args__` replaces it and loses the check, so it lists the check
 again; `build_auth_service` refuses to start without it:

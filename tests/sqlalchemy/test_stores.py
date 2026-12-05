@@ -19,7 +19,12 @@ from sessionwarden.sqlalchemy.stores import (
     SqlAlchemyUnitOfWork,
     SqlAlchemyUserStore,
 )
-from tests.sqlalchemy.models import IntKeyUser, IntKeyUserSession
+from tests.sqlalchemy.models import (
+    IntKeyUser,
+    IntKeyUserSession,
+    JoinedLoadUser,
+    JoinedLoadUserSession,
+)
 
 EMAIL = "user@example.com"
 OTHER_EMAIL = "other@example.com"
@@ -323,6 +328,44 @@ class TestSqlAlchemySessionStore:
                     .with_for_update(nowait=True)
                 )
                 assert locked_after_commit.scalar_one().id == session_id
+
+        # The session model loads its user through an inner join, whose row a plain FOR UPDATE
+        # would lock as well
+        async def test_get_by_id_for_update_joined_user_leaves_user_row_unlocked(
+            self, db_session: AsyncSession, session_factory: async_sessionmaker[AsyncSession]
+        ):
+            member = JoinedLoadUser(email=EMAIL, hashed_password=STORED_HASH)
+            db_session.add(member)
+            await db_session.flush()
+            member_session_store = SqlAlchemySessionStore(
+                db_session,
+                session_model=JoinedLoadUserSession,
+                owner_name="member_id",
+                user_model=JoinedLoadUser,
+                user_key_name="id",
+            )
+            member_session = await member_session_store.create(
+                session_id=uuid.uuid4(),
+                user_key=member.id,
+                user_agent=None,
+                refresh_generation=INITIAL_REFRESH_GENERATION,
+                refresh_token_hash=REFRESH_TOKEN_HASH,
+                created_at=NOW - ONE_DAY,
+                last_used_at=NOW - ONE_DAY,
+                expires_at=NOW + ONE_DAY,
+            )
+            await db_session.commit()
+
+            found = await member_session_store.get_by_id_for_update(member_session.id)
+
+            assert found is member_session
+            async with session_factory() as other_session:
+                locked_member = await other_session.execute(
+                    select(JoinedLoadUser.id)
+                    .where(JoinedLoadUser.id == member.id)
+                    .with_for_update(nowait=True)
+                )
+                assert locked_member.scalar_one() == member.id
 
     class TestRevokeActive:
         async def test_revoke_active_then_commit_is_visible_to_other_session(
