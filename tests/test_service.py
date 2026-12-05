@@ -9,7 +9,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from sessionwarden.config import AuthConfig
-from sessionwarden.emails import fingerprint_email
+from sessionwarden.emails import EMAIL_MAX_LENGTH, fingerprint_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.errors import (
     AuthServiceBusy,
@@ -111,6 +111,8 @@ UNSUPPORTED_EMAILS = [
     pytest.param("us​er@example.com", id="zero_width_space"),
     # The Kelvin sign, which lower-casing would turn into the ASCII "k" of kate@example.com
     pytest.param("Kate@example.com", id="kelvin_sign"),
+    # The right shape, but longer than the column could hold
+    pytest.param("u" * EMAIL_MAX_LENGTH + "@example.com", id="longer_than_column"),
 ]
 UNSUPPORTED_EMAIL_LOG = {
     "event": "user_authenticate_rejected_unsupported_email",

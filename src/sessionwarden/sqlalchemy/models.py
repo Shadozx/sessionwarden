@@ -12,12 +12,11 @@ from typing import Any
 from sqlalchemy import CheckConstraint, DateTime, Enum, String
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column, validates
 
-from sessionwarden.emails import is_supported_email, normalize_email
+from sessionwarden.emails import EMAIL_MAX_LENGTH, is_supported_email, normalize_email
 from sessionwarden.enums import SessionRevocationReason
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
 from sessionwarden.rules import INITIAL_PASSWORD_VERSION, INITIAL_REFRESH_GENERATION
 
-EMAIL_MAX_LENGTH = 255
 HASHED_PASSWORD_MAX_LENGTH = 255
 # A SHA-256 hex digest
 REFRESH_TOKEN_HASH_LENGTH = 64
