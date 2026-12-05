@@ -93,13 +93,15 @@ def _rolls_back_on_error(
     the application's session, and no row lock held until the application closes it. A rollback
     also expires every object the application has loaded in that session, so the checks that
     need no database run before the decorated part, and a call they turn down rolls nothing
-    back.
+    back. A session holding changes of the application is refused before the call, outside the
+    rollback: committing them or throwing them away is the application's decision.
     Cancellation is let through without a rollback: awaiting the database in a cancelled task
     could hang it, and the application's session cleanup rolls back as it closes.
     """
 
     @functools.wraps(method)
     async def call_rolling_back_on_error(self: ServiceT, *args: P.args, **kwargs: P.kwargs) -> R:
+        self._check_no_pending_changes()
         try:
             return await method(self, *args, **kwargs)
         except Exception:
@@ -691,6 +693,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             raise ValueError("clock must return a timezone-aware datetime.")
 
         return now
+
+    def _check_no_pending_changes(self) -> None:
+        if self._unit_of_work.has_pending_changes():
+            raise ValueError(
+                "The database session holds changes that are not committed: commit or roll them "
+                "back before calling the service."
+            )
 
     async def _roll_back_after_error(self) -> None:
         try:

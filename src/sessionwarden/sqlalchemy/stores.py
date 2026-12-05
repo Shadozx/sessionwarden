@@ -234,3 +234,10 @@ class SqlAlchemyUnitOfWork:
 
     async def rollback(self) -> None:
         await self._db_session.rollback()
+
+    def has_pending_changes(self) -> bool:
+        db_session = self._db_session
+        # dirty also holds an object whose attribute was set to the value it already had
+        return bool(db_session.new or db_session.deleted) or any(
+            db_session.is_modified(instance) for instance in db_session.dirty
+        )

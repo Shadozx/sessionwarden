@@ -148,6 +148,15 @@ class UnitOfWork(Protocol):
 
     async def rollback(self) -> None: ...
 
+    def has_pending_changes(self) -> bool:
+        """Whether the session holds changes of the application not yet sent to the database.
+
+        The service commits, and rolls back when it fails, so it would take such changes along;
+        it refuses to start a write while there are any. Changes already flushed are past this
+        check.
+        """
+        ...
+
 
 class PasswordHasher(Protocol):
     """What the service needs from a hasher; Argon2Hasher is the one the library provides."""

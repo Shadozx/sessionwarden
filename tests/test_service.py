@@ -56,6 +56,11 @@ CODEC = TokenCodec(CONFIG)
 NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
 NAIVE_NOW = NOW.replace(tzinfo=None)
 NAIVE_CLOCK_PATTERN = f"^{re.escape('clock must return a timezone-aware datetime.')}$"
+PENDING_CHANGES_MESSAGE = (
+    "The database session holds changes that are not committed: commit or roll them back "
+    "before calling the service."
+)
+PENDING_CHANGES_PATTERN = f"^{re.escape(PENDING_CHANGES_MESSAGE)}$"
 ONE_DAY = timedelta(days=1)
 ONE_SECOND = timedelta(seconds=1)
 # The time once a lock a call waited for is granted; the call must act at it, not at NOW
@@ -2774,4 +2779,29 @@ class TestRollbackOnError:
         with pytest.raises(asyncio.CancelledError):
             await service.revoke_all_sessions(USER_KEY)
 
+        assert unit_of_work.rollbacks == 0
+
+
+class TestPendingChanges:
+    # Committing would save the application's changes and a rollback would throw them away, so
+    # the call is refused before it reaches the database and leaves them to the application
+    @pytest.mark.parametrize("call", WRITE_METHOD_CALLS)
+    async def test_write_method_pending_changes_raises_value_error_without_commit_or_rollback(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        user: FakeUser,
+        active_session: FakeUserSession,
+        call: WriteCall,
+    ):
+        unit_of_work.pending_changes = True
+
+        with pytest.raises(ValueError, match=PENDING_CHANGES_PATTERN):
+            await call(service, user, active_session)
+
+        assert user_store.locked_keys == []
+        assert session_store.locked_ids == []
+        assert unit_of_work.commits == 0
         assert unit_of_work.rollbacks == 0

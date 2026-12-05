@@ -167,6 +167,52 @@ class TestSqlAlchemyUnitOfWork:
 
         assert await read_hash(session_factory, user_id) == STORED_HASH
 
+    async def test_has_pending_changes_committed_session_returns_false(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        assert not SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
+    async def test_has_pending_changes_added_object_returns_true(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        db_session.add(
+            IntKeyUser(email=OTHER_EMAIL, username=OTHER_USERNAME, hashed_password=STORED_HASH)
+        )
+
+        assert SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
+    async def test_has_pending_changes_changed_field_returns_true(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        user.hashed_password = CHANGED_HASH
+
+        assert SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
+    async def test_has_pending_changes_field_set_to_same_value_returns_false(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        # The session lists the object as dirty all the same; nothing would be written
+        user.hashed_password = STORED_HASH
+
+        assert user in db_session.dirty
+        assert not SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
+    async def test_has_pending_changes_deleted_object_returns_true(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        await db_session.delete(user)
+
+        assert SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
+    async def test_has_pending_changes_flushed_change_returns_false(
+        self, db_session: AsyncSession, user: IntKeyUser
+    ):
+        # The limit of the check: a change already sent to the database is no longer pending
+        user.hashed_password = CHANGED_HASH
+        await db_session.flush()
+
+        assert not SqlAlchemyUnitOfWork(db_session).has_pending_changes()
+
 
 @pytest.fixture
 def session_store(
