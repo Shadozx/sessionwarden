@@ -364,11 +364,13 @@ The library works as described only where each of these holds:
 - **Python 3.11 or later, the same version on every server of the application.** Which
   characters a new password may hold follows the Unicode version of the Python running (see
   [Passwords](#passwords)), so servers on different versions would accept different passwords.
-- **Postgres.** Refresh, logout, login and password change serialize on `SELECT ... FOR
-  UPDATE`. SQLite ignores it without an error, and the protection against concurrent requests
-  is gone with it.
+- **Postgres.** Refresh, logout, login and password change serialize on `SELECT ... FOR NO
+  KEY UPDATE` of the user or session row. SQLite ignores it without an error, and the
+  protection against concurrent requests is gone with it. The lock is the one an `UPDATE`
+  that keeps the key takes, so the application's own inserts that reference a locked user or
+  session do not wait for it.
 - **`READ COMMITTED`, the Postgres default.** Under `REPEATABLE READ` or `SERIALIZABLE`, a
-  `FOR UPDATE` on a row that a concurrent transaction has changed and committed raises a
+  row lock on a row that a concurrent transaction has changed and committed raises a
   serialization error, and the client gets a 500 instead of `InvalidCredentials` or
   `InvalidToken`. The concurrency tests run under `READ COMMITTED`, in the orders they set up,
   not in every possible interleaving.

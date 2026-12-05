@@ -10,6 +10,12 @@ lazy="joined" too. Every query that returns models calls unique(): a joined coll
 yields a row per element, which SQLAlchemy refuses to return without it. The locking queries
 lock only the store's own table: Postgres refuses FOR UPDATE on the nullable side of an outer
 join, and an inner join would lock the joined rows as well.
+
+The locks are FOR NO KEY UPDATE, the lock an UPDATE that keeps the key takes: the stores never
+change a key. Two of them still wait for each other, so logins, refreshes and password
+changes stay serialized, while a foreign key check, which takes FOR KEY SHARE on the
+referenced row, does not wait: the application can insert rows that reference a locked user
+or session.
 """
 
 from collections.abc import Sequence
@@ -57,7 +63,7 @@ class SqlAlchemyUserStore(Generic[UserModelT]):
         result = await self._db_session.execute(
             select(self._user_model)
             .where(self._key_column == key)
-            .with_for_update(of=self._user_model)
+            .with_for_update(of=self._user_model, key_share=True)
             .execution_options(populate_existing=True)
         )
 
@@ -145,7 +151,7 @@ class SqlAlchemySessionStore(Generic[SessionModelT, UserModelT]):
         result = await self._db_session.execute(
             select(self._session_model)
             .where(self._session_model.id == session_id)
-            .with_for_update(of=self._session_model)
+            .with_for_update(of=self._session_model, key_share=True)
             .execution_options(populate_existing=True)
         )
 

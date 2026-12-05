@@ -94,11 +94,13 @@ class TestSqlAlchemyUserStore:
             await user_store.get_by_key_for_update(user.id)
 
             async with session_factory() as other_session:
+                # FOR SHARE, the weakest lock the store's own must stop: a weaker store lock
+                # would let it through, and two logins with it
                 with pytest.raises(DBAPIError) as exc_info:
                     await other_session.execute(
                         select(IntKeyUser)
                         .where(IntKeyUser.id == user.id)
-                        .with_for_update(nowait=True)
+                        .with_for_update(read=True, nowait=True)
                     )
                 assert exc_info.value.orig is not None
                 assert getattr(exc_info.value.orig, "sqlstate", None) == LOCK_NOT_AVAILABLE
@@ -110,6 +112,23 @@ class TestSqlAlchemyUserStore:
                     select(IntKeyUser).where(IntKeyUser.id == user.id).with_for_update(nowait=True)
                 )
                 assert locked_after_commit.scalar_one().id == user.id
+
+        # A foreign key check on a row that references the user takes FOR KEY SHARE on it
+        async def test_get_by_key_for_update_leaves_row_open_to_key_share_lock(
+            self,
+            user_store: SqlAlchemyUserStore[IntKeyUser],
+            session_factory: async_sessionmaker[AsyncSession],
+            user: IntKeyUser,
+        ):
+            await user_store.get_by_key_for_update(user.id)
+
+            async with session_factory() as other_session:
+                key_shared = await other_session.execute(
+                    select(IntKeyUser.id)
+                    .where(IntKeyUser.id == user.id)
+                    .with_for_update(read=True, key_share=True, nowait=True)
+                )
+                assert key_shared.scalar_one() == user.id
 
     class TestUpdate:
         async def test_update_then_commit_is_visible_to_other_session(
@@ -311,11 +330,13 @@ class TestSqlAlchemySessionStore:
             await session_store.get_by_id_for_update(session_id)
 
             async with session_factory() as other_session:
+                # FOR SHARE, the weakest lock the store's own must stop: a weaker store lock
+                # would let it through, and two refreshes with it
                 with pytest.raises(DBAPIError) as exc_info:
                     await other_session.execute(
                         select(IntKeyUserSession)
                         .where(IntKeyUserSession.id == session_id)
-                        .with_for_update(nowait=True)
+                        .with_for_update(read=True, nowait=True)
                     )
                 assert getattr(exc_info.value.orig, "sqlstate", None) == LOCK_NOT_AVAILABLE
 
@@ -328,6 +349,23 @@ class TestSqlAlchemySessionStore:
                     .with_for_update(nowait=True)
                 )
                 assert locked_after_commit.scalar_one().id == session_id
+
+        # A foreign key check on a row that references the session takes FOR KEY SHARE on it
+        async def test_get_by_id_for_update_leaves_row_open_to_key_share_lock(
+            self,
+            session_store: SqlAlchemySessionStore[IntKeyUserSession, IntKeyUser],
+            session_factory: async_sessionmaker[AsyncSession],
+            user_session: IntKeyUserSession,
+        ):
+            await session_store.get_by_id_for_update(user_session.id)
+
+            async with session_factory() as other_session:
+                key_shared = await other_session.execute(
+                    select(IntKeyUserSession.id)
+                    .where(IntKeyUserSession.id == user_session.id)
+                    .with_for_update(read=True, key_share=True, nowait=True)
+                )
+                assert key_shared.scalar_one() == user_session.id
 
         # The session model loads its user through an inner join, whose row a plain FOR UPDATE
         # would lock as well
