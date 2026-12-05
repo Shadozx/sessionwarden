@@ -297,7 +297,7 @@ field. The same rules are public, so the schema and the service cannot disagree:
 | `is_supported_email(email)` | whether that form fits what the users table stores |
 | `password_length(password)` | the length the password limits apply to, after normalization |
 | `MAX_PASSWORD_LENGTH` | the longest password the library accepts |
-| `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for |
+| `has_invalid_password_characters(password)` | whether a new password holds a character `PasswordInvalidCharacters` stands for; `ValueError` past 4096 characters, which no password can be, so a schema that checks characters before the length never scans a long string |
 
 The shortest password is the application's own `AuthConfig.min_password_length`.
 

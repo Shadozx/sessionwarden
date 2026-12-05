@@ -267,6 +267,26 @@ class TestHasInvalidPasswordCharacters:
     def test_has_invalid_password_characters_invalid_character_returns_true(self, password: str):
         assert has_invalid_password_characters(password) is True
 
+    def test_has_invalid_password_characters_at_normalization_limit_checks_characters(self):
+        password = "p" * MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION
+
+        assert has_invalid_password_characters(password) is False
+
+    # A schema may check the characters before the length; no password is that long anyway
+    def test_has_invalid_password_characters_past_normalization_limit_raises_value_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        password = "p" * (MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION + 1)
+        message = "password is too long to check its characters."
+
+        def fail_enforce(password: str) -> str:
+            raise AssertionError("scanned a password that is too long either way")
+
+        monkeypatch.setattr(passwords._OPAQUE_STRING, "enforce", fail_enforce)
+
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            has_invalid_password_characters(password)
+
 
 class TestPasswordLength:
     def test_password_length_limit_equals_documented_value(self):

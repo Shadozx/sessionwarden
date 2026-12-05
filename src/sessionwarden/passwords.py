@@ -113,11 +113,17 @@ def has_invalid_password_characters(password: str) -> bool:
 
     Only for a password being set; a password being checked meets is_hashable_password instead.
     An empty password holds no such character; its length is the length check's matter.
-    Checked once the length is within MAX_PASSWORD_LENGTH, so it never scans a long string.
+    The service checks the length first. A caller that checks the characters first gets a
+    ValueError for a string past MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION, which no password can
+    be, rather than a scan of the whole string.
     """
 
     if not password:
         return False
+
+    # The password stays out of the message, which ends up in tracebacks
+    if len(password) > MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION:
+        raise ValueError("password is too long to check its characters.")
 
     try:
         _OPAQUE_STRING.enforce(password)
