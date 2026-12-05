@@ -25,7 +25,7 @@ from sessionwarden.errors import (
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
 from sessionwarden.protocols import USER_AGENT_MAX_LENGTH
-from sessionwarden.rules import INITIAL_REFRESH_GENERATION
+from sessionwarden.rules import INITIAL_REFRESH_GENERATION, MIN_REFRESHED_SESSION_LIFETIME
 from sessionwarden.service import MAX_SESSION_PAGE_LIMIT, AuthService, SessionPage
 from sessionwarden.tokens import TokenCodec, TokenPair, hash_refresh_secret, parse_refresh_token
 from tests.fakes import (
@@ -259,6 +259,30 @@ class TestStartSession:
         assert_tokens_name_session(tokens, user_session)
         # A step of the application's transaction: the application commits it
         assert unit_of_work.commits == 0
+
+    async def test_start_session_idle_lifetime_shorter_than_access_token_ends_token_with_session(
+        self,
+        password_hasher: FakePasswordHasher,
+        user_store: FakeUserStore,
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        clock: FakeClock,
+        user: FakeUser,
+    ):
+        short_idle_ttl = ACCESS_TOKEN_TTL - ONE_SECOND
+        service = AuthService(
+            config=dataclasses.replace(CONFIG, session_idle_ttl=short_idle_ttl),
+            password_hasher=password_hasher,
+            user_store=user_store,
+            session_store=session_store,
+            unit_of_work=unit_of_work,
+            clock=lambda: clock.utc_now(),
+        )
+
+        tokens = await service.start_session(user, user_agent=None)
+
+        assert read_jwt_claims(tokens.access_token)["exp"] == (NOW + short_idle_ttl).timestamp()
+        assert tokens.expires_in == int(short_idle_ttl.total_seconds())
 
     async def test_start_session_long_user_agent_sets_truncated_value(
         self,
@@ -987,6 +1011,30 @@ def rotate_away_from_presented(
     user_session.rotated_at = NOW - rotation_age
 
 
+def present_previous_secret_in_grace(user_session: FakeUserSession) -> None:
+    rotate_away_from_presented(
+        user_session,
+        rotation_age=ONE_SECOND,
+        current_secret=CODEC.derive_refresh_secret(
+            user_session.id, user_session.refresh_generation
+        ),
+    )
+
+
+# Both secrets a refresh can be served with
+SERVED_SECRETS = [
+    pytest.param(keep_unrotated, id="current"),
+    pytest.param(present_previous_secret_in_grace, id="previous_in_grace"),
+]
+
+
+def end_session_after(user_session: FakeUserSession, remaining: timedelta) -> None:
+    """Make the session reach the end of its maximum lifetime remaining after NOW."""
+
+    user_session.created_at = NOW - CONFIG.session_max_ttl + remaining
+    user_session.expires_at = NOW + remaining
+
+
 class TestRefresh:
     async def test_refresh_reads_clock_after_acquiring_session_lock(
         self,
@@ -1288,6 +1336,56 @@ class TestRefresh:
         ]
         assert session_store.updated == [active_session]
         assert unit_of_work.commits == 1
+
+    # At the end of its maximum lifetime a session has too little left to issue tokens for
+    @pytest.mark.parametrize("serve_secret", SERVED_SECRETS)
+    async def test_refresh_session_ending_within_minimum_lifetime_raises_invalid_token(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        session_store: FakeSessionStore,
+        unit_of_work: FakeUnitOfWork,
+        active_session: FakeUserSession,
+        serve_secret: Callable[[FakeUserSession], None],
+    ):
+        end_session_after(active_session, MIN_REFRESHED_SESSION_LIFETIME - ONE_MICROSECOND)
+        serve_secret(active_session)
+        untouched = dataclasses.replace(active_session)
+
+        with capture_logs() as logs:
+            with pytest.raises(InvalidToken):
+                await service.refresh(refresh_token_for(active_session))
+
+        assert logs == [
+            {
+                "event": "refresh_token_rejected_session_expired",
+                "session_id": str(active_session.id),
+                "log_level": "info",
+            }
+        ]
+        assert active_session == untouched
+        assert session_store.updated == []
+        assert unit_of_work.commits == 0
+
+    @pytest.mark.parametrize(
+        "remaining",
+        [
+            pytest.param(MIN_REFRESHED_SESSION_LIFETIME, id="minimum_lifetime"),
+            pytest.param(ACCESS_TOKEN_TTL - ONE_SECOND, id="shorter_than_access_token"),
+        ],
+    )
+    async def test_refresh_session_ending_before_access_token_ends_access_token_with_it(
+        self,
+        service: AuthService[FakeUser, FakeUserSession, int],
+        active_session: FakeUserSession,
+        remaining: timedelta,
+    ):
+        end_session_after(active_session, remaining)
+
+        tokens = await service.refresh(refresh_token_for(active_session))
+
+        assert active_session.expires_at == NOW + remaining
+        assert read_jwt_claims(tokens.access_token)["exp"] == (NOW + remaining).timestamp()
+        assert tokens.expires_in == int(remaining.total_seconds())
 
     async def test_refresh_previous_secret_with_random_current_raises_invalid_token(
         self,

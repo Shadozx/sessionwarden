@@ -46,6 +46,7 @@ from sessionwarden.protocols import (
 )
 from sessionwarden.rules import (
     INITIAL_REFRESH_GENERATION,
+    MIN_REFRESHED_SESSION_LIFETIME,
     RefreshTokenMatch,
     calculate_new_session_expiry,
     calculate_refreshed_session_expiry,
@@ -313,6 +314,15 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             )
             raise InvalidToken
 
+        # Worked out before the session is touched: at the end of its maximum lifetime a refresh
+        # would leave too little to use, and is turned down as an expired session
+        expires_at = calculate_refreshed_session_expiry(
+            created_at=fields.created_at, now=now, config=self._config
+        )
+        if expires_at - now < MIN_REFRESHED_SESSION_LIFETIME:
+            self._log_session_expired(fields.id)
+            raise InvalidToken
+
         if match is RefreshTokenMatch.CURRENT:
             fields.previous_refresh_token_hash = fields.refresh_token_hash
             fields.rotated_at = now
@@ -331,11 +341,13 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             assert_never(match)
 
         fields.last_used_at = now
-        fields.expires_at = calculate_refreshed_session_expiry(
-            created_at=fields.created_at, now=now, config=self._config
-        )
+        fields.expires_at = expires_at
         tokens = self._issue_tokens(
-            self._session_store.user_key_of(user_session), fields.id, secret, now
+            self._session_store.user_key_of(user_session),
+            fields.id,
+            secret,
+            now,
+            session_expires_at=expires_at,
         )
 
         await self._session_store.update(user_session)
@@ -609,6 +621,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         session_id = uuid4()
         secret = self._codec.derive_refresh_secret(session_id, INITIAL_REFRESH_GENERATION)
+        expires_at = calculate_new_session_expiry(now=now, config=self._config)
         user_session = await self._session_store.create(
             session_id=session_id,
             user_key=user_key,
@@ -617,9 +630,11 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
             refresh_token_hash=hash_refresh_secret(secret),
             created_at=now,
             last_used_at=now,
-            expires_at=calculate_new_session_expiry(now=now, config=self._config),
+            expires_at=expires_at,
         )
-        tokens = self._issue_tokens(user_key, session_id, secret, now)
+        tokens = self._issue_tokens(
+            user_key, session_id, secret, now, session_expires_at=expires_at
+        )
 
         # Not committed here: password login commits itself, start_session leaves it to the
         # application
@@ -767,7 +782,7 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
 
         # The same boundary as rules.is_session_active, checked apart for its own log event
         if fields.expires_at <= (now if now is not None else self._now()):
-            logger.info("refresh_token_rejected_session_expired", session_id=str(session_id))
+            self._log_session_expired(session_id)
             return False
 
         return True
@@ -775,6 +790,10 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
     @staticmethod
     def _log_session_not_found(session_id: UUID) -> None:
         logger.warning("refresh_token_rejected_session_not_found", session_id=str(session_id))
+
+    @staticmethod
+    def _log_session_expired(session_id: UUID) -> None:
+        logger.info("refresh_token_rejected_session_expired", session_id=str(session_id))
 
     async def _revoke_for_reuse(self, user_session: SessionT, now: datetime) -> None:
         # Commits here: the caller raises or returns right after, and the rollback at the end of
@@ -807,12 +826,22 @@ class AuthService(Generic[UserT, SessionT, KeyT]):
         return secret
 
     def _issue_tokens(
-        self, user_key: KeyT, session_id: UUID, secret: str, now: datetime
+        self,
+        user_key: KeyT,
+        session_id: UUID,
+        secret: str,
+        now: datetime,
+        *,
+        session_expires_at: datetime,
     ) -> TokenPair:
+        # The access token ends with its session at the latest, so expires_in tells the client
+        # when it has to refresh rather than a time past which the session is gone
+        access_expires_at = min(now + self._config.access_token_ttl, session_expires_at)
+
         return TokenPair(
             access_token=self._codec.create_access_token(
-                user_id=str(user_key), session_id=session_id, now=now
+                user_id=str(user_key), session_id=session_id, now=now, expires_at=access_expires_at
             ),
             refresh_token=self._codec.create_refresh_token(session_id, secret),
-            expires_in=int(self._config.access_token_ttl.total_seconds()),
+            expires_in=int((access_expires_at - now).total_seconds()),
         )

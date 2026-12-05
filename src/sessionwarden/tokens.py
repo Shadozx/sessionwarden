@@ -79,12 +79,21 @@ class TokenCodec:
     def __init__(self, config: AuthConfig):
         self._config = config
 
-    def create_access_token(self, *, user_id: str, session_id: UUID, now: datetime) -> str:
+    def create_access_token(
+        self, *, user_id: str, session_id: UUID, now: datetime, expires_at: datetime | None = None
+    ) -> str:
+        """An access token issued at now, valid for access_token_ttl or until expires_at if given.
+
+        expires_at lets the token end with its session rather than outlive it.
+        """
+
         # Float timestamps from .timestamp() and this claim order are part of the format
         claims = {
             "sub": user_id,
             "sid": str(session_id),
-            "exp": (now + self._config.access_token_ttl).timestamp(),
+            "exp": (
+                expires_at if expires_at is not None else now + self._config.access_token_ttl
+            ).timestamp(),
             "iat": now.timestamp(),
             "iss": self._config.issuer,
             "aud": self._config.audience,

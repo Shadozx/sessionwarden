@@ -2,7 +2,7 @@
 
 import enum
 import hmac
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sessionwarden.config import AuthConfig
 
@@ -10,6 +10,9 @@ from sessionwarden.config import AuthConfig
 INITIAL_REFRESH_GENERATION = 0
 # Version of the password a new user starts with
 INITIAL_PASSWORD_VERSION = 0
+# A refresh that would leave the session less than this is turned down as an expired one: token
+# times are checked in whole seconds, so its access token could be expired as it is issued
+MIN_REFRESHED_SESSION_LIFETIME = timedelta(seconds=1)
 
 
 # A str mixin rather than StrEnum, the same as every enum of the library
