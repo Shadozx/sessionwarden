@@ -184,14 +184,21 @@ class Argon2Hasher:
         return await self._run(partial(self._hash_password, normalize_password(password)))
 
     async def verify(self, plain_password: str, hashed_password: str) -> bool:
+        normalized_password = normalize_password(plain_password)
         try:
             return await self._run(
-                partial(self._verify_password, normalize_password(plain_password), hashed_password)
+                partial(self._verify_password, normalized_password, hashed_password)
             )
         except (InvalidHashError, VerificationError):
             # Logged here, not in the worker: the pool does not carry the request's context
             # variables, so an event from the worker could not be tied to the request
             logger.error("password_hash_invalid")
+            # A broken hash fails before Argon2 runs. The dummy check spends the time a real one
+            # takes, so a quick answer does not tell which account holds a broken hash. Run
+            # directly rather than through verify_dummy, which goes through verify again.
+            await self._run(
+                partial(self._verify_password, normalized_password, self._dummy_password_hash)
+            )
             return False
 
     async def verify_dummy(self, plain_password: str) -> None:

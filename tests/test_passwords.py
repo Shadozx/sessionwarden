@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from argon2 import Parameters, PasswordHasher, extract_parameters, profiles
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from argon2.low_level import ARGON2_VERSION
 from precis_i18n import get_profile
 from pytest_mock import MockerFixture
@@ -441,6 +442,31 @@ class TestArgon2Hasher:
 
             assert not is_password_valid
             assert logs == [INVALID_HASH_LOG]
+
+        # A broken hash fails before Argon2 runs, so without the dummy check a quick answer would
+        # tell which account holds one
+        @pytest.mark.parametrize(
+            "error",
+            [
+                pytest.param(InvalidHashError(), id="not_argon2"),
+                pytest.param(VerificationError(), id="damaged_argon2"),
+            ],
+        )
+        async def test_verify_unparsable_hash_runs_dummy_check(
+            self, hasher_factory, mocker: MockerFixture, error: Exception
+        ):
+            backend = mocker.Mock()
+            backend.hash.return_value = TEST_PASSWORD_HASH
+            backend.verify.side_effect = [error, VerifyMismatchError()]
+            hasher = hasher_factory(backend=backend)
+
+            is_password_valid = await hasher.verify(TEST_PASSWORD, INVALID_PASSWORD_HASH)
+
+            assert not is_password_valid
+            assert backend.verify.call_args_list == [
+                mocker.call(INVALID_PASSWORD_HASH, TEST_PASSWORD),
+                mocker.call(TEST_PASSWORD_HASH, TEST_PASSWORD),
+            ]
 
         async def test_verify_unparsable_hash_logs_event_with_request_context(self, hasher_factory):
             hasher = hasher_factory()
