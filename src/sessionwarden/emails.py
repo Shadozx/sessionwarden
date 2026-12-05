@@ -42,6 +42,11 @@ def fingerprint_email(email: str, *, key: str) -> str:
     """Short stable identifier of an address for logs, which never contain the address itself."""
 
     message = f"log-email:{normalize_email(email)}"
-    digest = hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
+    # surrogatepass encodes a lone surrogate too: an address that is no valid text still gets a
+    # fingerprint, where a UnicodeEncodeError would carry the whole address into a traceback.
+    # Any other string encodes as before, so fingerprints already logged still match.
+    digest = hmac.new(
+        key.encode(), message.encode(errors="surrogatepass"), hashlib.sha256
+    ).hexdigest()
 
     return digest[:FINGERPRINT_HEX_LENGTH]

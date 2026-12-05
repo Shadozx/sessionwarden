@@ -18,6 +18,9 @@ LONGEST_EMAIL = "a" * (EMAIL_MAX_LENGTH - len(EMAIL_DOMAIN)) + EMAIL_DOMAIN
 PADDED_EMAIL = f" \t{NORMALIZED_EMAIL}\n "
 MIXED_CASE_EMAIL = "User@Example.COM"
 NON_ASCII_MIXED_CASE_EMAIL = "Üser@Example.COM"
+# Neither can be encoded as UTF-8: each holds a different lone surrogate
+LONE_SURROGATE_EMAIL = "us\ud800er@example.com"
+OTHER_LONE_SURROGATE_EMAIL = "us\udfffer@example.com"
 # Starts with the Kelvin sign, which lower-cases to the ASCII "k" of kate@example.com
 KELVIN_SIGN_EMAIL = "Kate@example.com"
 
@@ -126,3 +129,11 @@ class TestFingerprintEmail:
         fingerprint = fingerprint_email(ORIGINAL_EMAIL, key=ORIGINAL_FINGERPRINT_KEY)
 
         assert fingerprint == ORIGINAL_FINGERPRINT
+
+    # An address from a JSON "\ud800" escape, fingerprinted before any check turned it down
+    def test_fingerprint_email_lone_surrogate_returns_fingerprint(self):
+        fingerprint = fingerprint_email(LONE_SURROGATE_EMAIL, key=FINGERPRINT_KEY)
+
+        assert len(fingerprint) == FINGERPRINT_HEX_LENGTH
+        assert fingerprint != fingerprint_email(OTHER_LONE_SURROGATE_EMAIL, key=FINGERPRINT_KEY)
+        assert fingerprint != fingerprint_email(NORMALIZED_EMAIL, key=FINGERPRINT_KEY)
