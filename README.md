@@ -4,8 +4,8 @@ Password and session authentication shared between applications: login, refresh 
 rotation, sessions, logout and password change. Endpoints, rate limits and error responses stay
 in the application; the library provides the logic behind them.
 
-Status: 0.1.0, the first release; the API may still change in minor versions before 1.0. Changes
-are listed in the [changelog](CHANGELOG.md).
+Status: 0.2.0; the API may still change in minor versions before 1.0. Changes are listed in the
+[changelog](CHANGELOG.md).
 
 ## Installation
 
@@ -14,11 +14,11 @@ The library is installed from a git tag with uv:
 ```toml
 [project]
 dependencies = [
-    "sessionwarden[sqlalchemy]~=0.1.0",
+    "sessionwarden[sqlalchemy]~=0.2.0",
 ]
 
 [tool.uv.sources]
-sessionwarden = { git = "https://github.com/Shadozx/sessionwarden", tag = "v0.1.0" }
+sessionwarden = { git = "https://github.com/Shadozx/sessionwarden", tag = "v0.2.0" }
 ```
 
 The `sqlalchemy` extra installs SQLAlchemy for the models and repositories in

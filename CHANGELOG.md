@@ -22,6 +22,84 @@ version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+### Changed
+
+These break an application written for 0.1.0; each says what to do.
+
+- A method that writes refuses with `ValueError` to start while the application's session holds
+  added, deleted or changed objects not yet flushed, since the service commits or rolls back
+  and would take them along. Commit or roll back your own changes before such a call. A
+  `UnitOfWork` of your own needs the new `has_pending_changes()` method. Changes already flushed
+  and Core statements are past this check; the README describes it under Transactions.
+- `start_session` no longer commits: commit once the rest of your sign-in work is done.
+- Limits are named `MAX_` or `MIN_` first: `sessionwarden.emails.EMAIL_MAX_LENGTH` is
+  `MAX_EMAIL_LENGTH`, `sessionwarden.protocols.USER_AGENT_MAX_LENGTH` is
+  `MAX_USER_AGENT_LENGTH`, and `sessionwarden.sqlalchemy.models.HASHED_PASSWORD_MAX_LENGTH` is
+  `MAX_HASHED_PASSWORD_LENGTH`. `sessionwarden.sqlalchemy.models.EMAIL_MAX_LENGTH` is gone;
+  import `MAX_EMAIL_LENGTH` from `sessionwarden`.
+- `AuthConfig` refuses an `access_token_ttl` under one second and a `refresh_reuse_grace` over
+  five minutes (`MIN_ACCESS_TOKEN_TTL`, `MAX_REFRESH_REUSE_GRACE`).
+- `build_auth_service` refuses models that inherit another mapped model, a nullable owner column
+  on the session model, and an owner column whose every index is partial.
+- `get_user_sessions` refuses an `offset` over `MAX_SESSION_PAGE_OFFSET` (10 000) with
+  `ValueError`. Bound the query parameter in your schema with it, or a larger offset becomes an
+  error rather than an empty page.
+- `has_invalid_password_characters` raises `ValueError` for a string longer than
+  `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION` (4096) rather than scanning it. A schema that
+  checks the length first never sees it.
+- `Argon2Hasher.shutdown()` fails the hashes still waiting for a thread with `RuntimeError` and
+  waits for the running ones; before, it ran the waiting ones too.
+
+### Added
+
+- Constants for schemas, exported from `sessionwarden`: `MAX_ACCESS_TOKEN_LENGTH`,
+  `MAX_EMAIL_LENGTH`, `MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION`, `MAX_REFRESH_REUSE_GRACE`,
+  `MAX_REFRESH_TOKEN_LENGTH`, `MAX_SESSION_PAGE_OFFSET`, `MIN_ACCESS_TOKEN_TTL`,
+  `MIN_PASSWORD_LENGTH_FLOOR`.
+- Models with relationships loaded by `lazy="joined"`: the row locks name their own table, and
+  every query applies `unique()`.
+- Wider dependency ranges: each lower bound is the oldest release the tests pass on, and CI
+  tests both ends of each range.
+
+### Fixed
+
+- A call turned down before it reaches the database, for a bad argument or token, no longer
+  rolls back the application's session, which expired every object the application had loaded.
+- The row locks of users and sessions are `FOR NO KEY UPDATE`, so an insert of the application
+  that refers to a locked user no longer waits for the lock to end.
+- `Argon2Hasher` keeps the hashes that wait for a thread in a queue of its own: a request
+  dropped while it waits leaves the queue at once, with its password, instead of holding a
+  place in the pool's queue until its turn came.
+- A stored hash that cannot be parsed costs the time of a real check, so a quick answer no
+  longer tells which account holds it.
+- `is_supported_email` rejects an address longer than the column (255), which could be neither
+  stored nor looked up.
+- An access token far longer than any the library issues is turned down before it is decoded.
+- `Result.tuples`, deprecated in SQLAlchemy 2.1, is no longer used.
+
+### Migration
+
+None: the schema of 0.1.0 stands.
+
+### Sessions and passwords
+
+- An access token expires no later than its session. A refresh that would leave the session
+  under a second is turned down as an expired session.
+- A `refresh_reuse_grace` of zero turns the grace off: the previous refresh token no longer
+  counts even at the instant of the rotation.
+- Email fingerprints are unchanged. An address that holds a lone surrogate now gets one, where
+  it raised `UnicodeEncodeError` before.
+- Password normalization and the default Argon2 parameters are unchanged.
+
+### Log events
+
+No event changes its name, level or fields. `refresh_token_rejected_session_not_found` is also
+logged for a session deleted while a refresh waited for its lock, and
+`refresh_token_rejected_session_expired` for a refresh that would leave the session under a
+second.
+
 ## [0.1.0] - 2026-11-28
 
 The first release. The [README](README.md) describes the API, the requirements and the security
@@ -89,5 +167,6 @@ CREATE TABLE user_sessions (
 CREATE INDEX ix_user_sessions_user_id ON user_sessions (user_id);
 ```
 
-[Unreleased]: https://github.com/Shadozx/sessionwarden/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Shadozx/sessionwarden/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Shadozx/sessionwarden/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Shadozx/sessionwarden/releases/tag/v0.1.0
