@@ -8,6 +8,7 @@ from sessionwarden.config import (
     MAX_REFRESH_REUSE_GRACE,
     MIN_ACCESS_TOKEN_TTL,
     MIN_PASSWORD_LENGTH_FLOOR,
+    MIN_SESSION_IDLE_TTL,
     AuthConfig,
 )
 from sessionwarden.emails import (
@@ -58,6 +59,7 @@ __all__ = [
     "MAX_SESSION_PAGE_OFFSET",
     "MIN_ACCESS_TOKEN_TTL",
     "MIN_PASSWORD_LENGTH_FLOOR",
+    "MIN_SESSION_IDLE_TTL",
     "Argon2Hasher",
     "AuthConfig",
     "AuthError",

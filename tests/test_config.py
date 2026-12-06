@@ -11,6 +11,7 @@ from sessionwarden.config import (
     MIN_ACCESS_TOKEN_TTL,
     MIN_PASSWORD_LENGTH_FLOOR,
     MIN_SECRET_LENGTH,
+    MIN_SESSION_IDLE_TTL,
     AuthConfig,
 )
 from sessionwarden.passwords import MAX_PASSWORD_LENGTH
@@ -251,6 +252,17 @@ class TestLifetimeFields:
 
         with pytest.raises(ValueError, match=exact_message(message)):
             make_config(access_token_ttl=MIN_ACCESS_TOKEN_TTL - timedelta(microseconds=1))
+
+    def test_session_idle_ttl_one_second_accepted(self):
+        config = make_config(session_idle_ttl=MIN_SESSION_IDLE_TTL)
+
+        assert config.session_idle_ttl == MIN_SESSION_IDLE_TTL
+
+    def test_session_idle_ttl_below_one_second_raises_value_error(self):
+        message = "session_idle_ttl must be at least 1 second."
+
+        with pytest.raises(ValueError, match=exact_message(message)):
+            make_config(session_idle_ttl=MIN_SESSION_IDLE_TTL - timedelta(microseconds=1))
 
     def test_refresh_reuse_grace_zero_accepted(self):
         no_grace = timedelta(0)
