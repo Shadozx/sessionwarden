@@ -464,7 +464,10 @@ being normalized, so a huge request body never holds up the event loop.
   memory_cost_kib`. Each hash runs `parallelism` threads: `concurrency × parallelism` close to
   the number of cores is a good start.
 - When `concurrency + max_queue` hashes are already running or waiting, the next call raises
-  `AuthServiceBusy`.
+  `AuthServiceBusy`. Waiting hashes start oldest first. One whose request is dropped while it
+  waits leaves the queue at once, with its password, and frees its slot; one dropped while
+  Argon2 runs keeps its slot until the hash ends. `shutdown()` fails the waiting hashes with
+  `RuntimeError` and waits for the running ones.
 - A login whose stored hash was made with other parameters rehashes the password. When the
   queue is full, the upgrade is skipped and the login goes on.
 - Change the parameters rarely. Until a user logs in again, their stored hash costs the old

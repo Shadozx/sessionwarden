@@ -1,6 +1,8 @@
 import asyncio
+import random
+import time
 import unicodedata
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock, get_ident
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ from sessionwarden.passwords import (
     MAX_PASSWORD_LENGTH,
     MAX_PASSWORD_LENGTH_BEFORE_NORMALIZATION,
     Argon2Hasher,
+    _HashTask,
     has_invalid_password_characters,
     is_hashable_password,
     normalize_password,
@@ -39,6 +42,22 @@ TEST_PASSWORD_HASH = "test-password-hash"
 WRONG_PASSWORD = "wrong-password"
 INVALID_PASSWORD_HASH = "invalid-hash"
 WORKER_TIMEOUT_SECONDS = 5
+WAITING_PASSWORD = "waiting-password"
+DROPPED_PASSWORD = "dropped-password"
+FAILING_PASSWORD = "failing-password"
+SHUT_DOWN_MESSAGE = "cannot schedule new futures after shutdown"
+# Waves of requests dropped while they wait, as a client that drops its logins would send
+DROPPED_WAVES = 20
+CALLS_PER_EVENT_LOOP = 5
+# Random drops at moments around the hand-over to the pool; the seed keeps a failure
+# repeatable
+STRESS_SEED = 7
+STRESS_CALLS = 300
+STRESS_CONCURRENCY = 2
+STRESS_DROP_SHARE = 0.33
+STRESS_DROP_DELAYS_SECONDS = (0, 0, 0.0005, 0.002)
+STRESS_HASH_SECONDS = 0.001
+STRESS_TIMEOUT_SECONDS = 30
 
 EXPECTED_MAX_PASSWORD_LENGTH = 128
 EXPECTED_ARGON2_TIME_COST = 3
@@ -118,6 +137,34 @@ class BlockingPasswordBackend:
 
     def verify(self, hash: str, password: str) -> bool:
         return self.hash(password) == hash
+
+    def check_needs_rehash(self, hash: str) -> bool:
+        return False
+
+
+class FailingPasswordBackend(BlockingPasswordBackend):
+    """Blocks like its parent, then fails for one password."""
+
+    def __init__(self, concurrency: int, failing_password: str):
+        super().__init__(concurrency)
+        self.failing_password = failing_password
+
+    def hash(self, password: str) -> str:
+        password_hash = super().hash(password)
+        if password == self.failing_password:
+            raise RuntimeError("Backend failed")
+        return password_hash
+
+
+class SleepingPasswordBackend:
+    """Takes a fixed time per hash, as Argon2 would, without blocking on the test."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+
+    def hash(self, password: str) -> str:
+        time.sleep(self.seconds)
+        return TEST_PASSWORD_HASH
 
     def check_needs_rehash(self, hash: str) -> bool:
         return False
@@ -655,7 +702,8 @@ class TestArgon2Hasher:
                 with pytest.raises(asyncio.CancelledError):
                     queued.throw(asyncio.CancelledError())
 
-                assert hasher._pending_count == concurrency
+                assert hasher._running_count == concurrency
+                assert not hasher._waiting
                 replacement = asyncio.create_task(hasher.hash(replacement_password))
                 await asyncio.sleep(0)
                 assert not replacement.done()
@@ -685,7 +733,7 @@ class TestArgon2Hasher:
             mocker.patch.object(hasher._executor, "submit", return_value=completed)
 
             assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
-            assert hasher._pending_count == 0
+            assert hasher._running_count == 0
             assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
 
         async def test_run_pool_rejected_task_releases_hash_slot(self, hasher_factory, mocker):
@@ -699,7 +747,7 @@ class TestArgon2Hasher:
                 await hasher.hash(TEST_PASSWORD)
 
             assert exc_info.value is submit_error
-            assert hasher._pending_count == 0
+            assert hasher._running_count == 0
             mocker.stop(mocked_submit)
             assert await hasher.verify(TEST_PASSWORD, await hasher.hash(TEST_PASSWORD))
 
@@ -708,8 +756,184 @@ class TestArgon2Hasher:
             hasher.shutdown()
 
             for _ in range(2):
-                with pytest.raises(
-                    RuntimeError, match="cannot schedule new futures after shutdown"
-                ):
+                with pytest.raises(RuntimeError, match=f"^{SHUT_DOWN_MESSAGE}$"):
                     await hasher.hash(TEST_PASSWORD)
-                assert hasher._pending_count == 0
+                assert hasher._running_count == 0
+
+        async def test_run_waiting_requests_start_oldest_first(self, hasher_factory):
+            concurrency = 1
+            waiting_passwords = ["first-waiting", "second-waiting", "third-waiting"]
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(
+                concurrency=concurrency, max_queue=len(waiting_passwords), backend=backend
+            )
+            tasks = [asyncio.create_task(hasher.hash(TEST_PASSWORD))]
+            try:
+                await wait_for_workers(backend)
+                for password in waiting_passwords:
+                    tasks.append(asyncio.create_task(hasher.hash(password)))
+                    await asyncio.sleep(0)
+            finally:
+                backend.release.set()
+                await asyncio.gather(*tasks)
+
+            assert backend.passwords == [TEST_PASSWORD, *waiting_passwords]
+
+        async def test_run_waiting_requests_stay_out_of_pool(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            concurrency = 2
+            max_queue = 3
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            submit = mocker.spy(hasher._executor, "submit")
+            tasks = [
+                asyncio.create_task(hasher.hash(TEST_PASSWORD))
+                for _ in range(concurrency + max_queue)
+            ]
+            try:
+                await wait_for_workers(backend)
+                await asyncio.sleep(0)
+
+                assert submit.call_count == concurrency
+                assert len(hasher._waiting) == max_queue
+            finally:
+                backend.release.set()
+                results = await asyncio.gather(*tasks)
+
+            assert results == [TEST_PASSWORD_HASH] * (concurrency + max_queue)
+            assert submit.call_count == concurrency + max_queue
+
+        # A client that drops its logins while they wait: the pool must not fill up with them
+        async def test_run_dropped_waiting_requests_never_reach_pool(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            concurrency = 1
+            max_queue = 3
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            submit = mocker.spy(hasher._executor, "submit")
+            running = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+            try:
+                await wait_for_workers(backend)
+                for _ in range(DROPPED_WAVES):
+                    dropped = [
+                        asyncio.create_task(hasher.hash(DROPPED_PASSWORD)) for _ in range(max_queue)
+                    ]
+                    await asyncio.sleep(0)
+                    for task in dropped:
+                        task.cancel()
+                    outcomes = await asyncio.gather(*dropped, return_exceptions=True)
+
+                    assert all(isinstance(o, asyncio.CancelledError) for o in outcomes)
+                    assert not hasher._waiting
+                assert submit.call_count == concurrency
+            finally:
+                backend.release.set()
+                await running
+
+            assert DROPPED_PASSWORD not in backend.passwords
+            assert hasher._running_count == 0
+
+        async def test_run_task_cancelled_before_start_skips_argon2(
+            self, hasher_factory, mocker: MockerFixture
+        ):
+            hasher = hasher_factory()
+            operation = mocker.Mock(return_value=TEST_PASSWORD_HASH)
+            # As if the slot had passed to a task whose caller cancelled it on the way
+            hasher._running_count = 1
+            task = _HashTask(operation)
+            task.future.cancel()
+
+            hasher._start(task)
+
+            operation.assert_not_called()
+            assert hasher._running_count == 0
+
+        async def test_run_failed_hash_starts_next_waiting_request(self, hasher_factory):
+            concurrency = 1
+            backend = FailingPasswordBackend(concurrency, FAILING_PASSWORD)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=1, backend=backend)
+            failing = asyncio.create_task(hasher.hash(FAILING_PASSWORD))
+            await wait_for_workers(backend)
+            waiting = asyncio.create_task(hasher.hash(WAITING_PASSWORD))
+            await asyncio.sleep(0)
+
+            backend.release.set()
+
+            with pytest.raises(RuntimeError, match="^Backend failed$"):
+                await failing
+            assert await asyncio.wait_for(waiting, WORKER_TIMEOUT_SECONDS) == TEST_PASSWORD_HASH
+
+        async def test_run_random_drops_leave_no_slot_taken(self, hasher_factory):
+            rng = random.Random(STRESS_SEED)
+            hasher = hasher_factory(
+                concurrency=STRESS_CONCURRENCY,
+                max_queue=STRESS_CALLS,
+                backend=SleepingPasswordBackend(STRESS_HASH_SECONDS),
+            )
+
+            async def call() -> str | None:
+                task = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+                if rng.random() < STRESS_DROP_SHARE:
+                    await asyncio.sleep(rng.choice(STRESS_DROP_DELAYS_SECONDS))
+                    task.cancel()
+                try:
+                    return await task
+                except asyncio.CancelledError:
+                    return None
+
+            results = await asyncio.wait_for(
+                asyncio.gather(*(call() for _ in range(STRESS_CALLS))), STRESS_TIMEOUT_SECONDS
+            )
+
+            assert set(results) <= {TEST_PASSWORD_HASH, None}
+            assert hasher._running_count == 0
+            assert not hasher._waiting
+            assert await hasher.hash(TEST_PASSWORD) == TEST_PASSWORD_HASH
+
+        def test_run_two_event_loops_share_one_hasher(self, hasher_factory):
+            hasher = hasher_factory(
+                max_queue=2 * CALLS_PER_EVENT_LOOP,
+                backend=SleepingPasswordBackend(STRESS_HASH_SECONDS),
+            )
+
+            async def hash_several() -> list[str]:
+                return await asyncio.gather(
+                    *(hasher.hash(TEST_PASSWORD) for _ in range(CALLS_PER_EVENT_LOOP))
+                )
+
+            # Each thread runs an event loop of its own, as a second application or a test would
+            with ThreadPoolExecutor(max_workers=2) as threads:
+                loops = [threads.submit(asyncio.run, hash_several()) for _ in range(2)]
+                results = [loop.result(WORKER_TIMEOUT_SECONDS) for loop in loops]
+
+            assert results == [[TEST_PASSWORD_HASH] * CALLS_PER_EVENT_LOOP] * 2
+
+    class TestShutdown:
+        async def test_shutdown_fails_waiting_request_and_finishes_running_one(
+            self, hasher_factory
+        ):
+            concurrency = 1
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=1, backend=backend)
+            running = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+            await wait_for_workers(backend)
+            waiting = asyncio.create_task(hasher.hash(WAITING_PASSWORD))
+            await asyncio.sleep(0)
+
+            shutting_down = asyncio.create_task(asyncio.to_thread(hasher.shutdown))
+
+            with pytest.raises(RuntimeError, match=f"^{SHUT_DOWN_MESSAGE}$"):
+                await asyncio.wait_for(waiting, WORKER_TIMEOUT_SECONDS)
+            # Turned down at once, not queued behind the running hash
+            with pytest.raises(RuntimeError, match=f"^{SHUT_DOWN_MESSAGE}$"):
+                await asyncio.wait_for(hasher.hash(TEST_PASSWORD), WORKER_TIMEOUT_SECONDS)
+            backend.release.set()
+            await shutting_down
+
+            assert await running == TEST_PASSWORD_HASH
+            assert backend.passwords == [TEST_PASSWORD]
+            # The failed request left nothing behind for the finished hash to pass its slot to
+            assert hasher._running_count == 0
+            assert not hasher._waiting

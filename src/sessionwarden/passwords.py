@@ -1,11 +1,12 @@
 import asyncio
 import secrets
 import unicodedata
+from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from threading import Lock
-from typing import TypeVar
+from typing import Any, Generic, TypeVar
 
 import structlog
 from argon2 import PasswordHasher, Type
@@ -50,6 +51,10 @@ ASCII_SPACE = " "
 
 # Random for each hasher, so no known password matches the dummy hash
 DUMMY_PASSWORD_BYTES = 32
+
+# The words ThreadPoolExecutor uses, so a call after shutdown fails the same way whether the
+# hasher or its pool turns it down
+_SHUT_DOWN_MESSAGE = "cannot schedule new futures after shutdown"
 
 # The RFC 8265 profile for passwords: which characters a password may hold, and its mapping
 _OPAQUE_STRING = get_profile("OpaqueString")
@@ -133,13 +138,28 @@ def has_invalid_password_characters(password: str) -> bool:
     return False
 
 
+class _HashTask(Generic[T]):
+    """A call for Argon2: its operation, which holds the password, and its caller's future."""
+
+    __slots__ = ("future", "operation")
+
+    def __init__(self, operation: Callable[[], T]):
+        self.operation = operation
+        self.future: Future[T] = Future()
+
+
 class Argon2Hasher:
-    """Run Argon2 in a worker pool with a limit on unfinished tasks.
+    """Run Argon2 in a worker pool, with a limit on the calls it holds.
 
     Passwords are normalized to NFC before hashing and verifying, so an application cannot
-    forget to do it. Cancelled work items remain in the executor queue until a worker skips
-    them (roughly 2 KB each, depending on Python and captured objects). concurrency bounds
-    concurrent Argon2 memory, not the total memory retained by cancelled queue entries.
+    forget to do it.
+
+    At most concurrency calls run, one per worker of the pool; up to max_queue more wait in
+    the hasher's own queue, oldest first, and any beyond raise AuthServiceBusy. A call
+    cancelled while it waits leaves the queue at once, its password with it, and frees its
+    slot; one cancelled while Argon2 runs keeps its slot until the hash ends, as Argon2
+    cannot be stopped. The pool never gets a call before a worker is free for it, so a stream
+    of dropped requests leaves nothing behind in it.
     """
 
     def __init__(
@@ -176,9 +196,13 @@ class Argon2Hasher:
         self._executor = ThreadPoolExecutor(
             max_workers=concurrency, thread_name_prefix="password-hash"
         )
+        self._concurrency = concurrency
         self._capacity = concurrency + max_queue
-        self._pending_count = 0
         self._lock = Lock()
+        # Calls handed to the pool, at most one per worker; the others wait in _waiting
+        self._running_count = 0
+        self._waiting: deque[_HashTask[Any]] = deque()
+        self._shut_down = False
 
     async def hash(self, password: str) -> str:
         return await self._run(partial(self._hash_password, normalize_password(password)))
@@ -215,30 +239,76 @@ class Argon2Hasher:
         return self._backend.check_needs_rehash(hashed_password)
 
     async def _run(self, operation: Callable[[], T]) -> T:
+        task = _HashTask(operation)
         with self._lock:
-            if self._pending_count >= self._capacity:
-                raise AuthServiceBusy(self._pending_count)
-            self._pending_count += 1
+            if self._shut_down:
+                raise RuntimeError(_SHUT_DOWN_MESSAGE)
+            pending_count = self._running_count + len(self._waiting)
+            if pending_count >= self._capacity:
+                raise AuthServiceBusy(pending_count)
+            start_now = self._running_count < self._concurrency
+            if start_now:
+                self._running_count += 1
+            else:
+                self._waiting.append(task)
 
+        if start_now:
+            self._start(task)
         try:
-            concurrent_future = self._executor.submit(operation)
-        except BaseException:
-            self._release_slot()
-            raise
-
-        # A completed future invokes this immediately, so registration must be outside the lock.
-        concurrent_future.add_done_callback(lambda _: self._release_slot())
-        try:
-            return await asyncio.wrap_future(concurrent_future)
+            return await asyncio.wrap_future(task.future)
         except asyncio.CancelledError:
-            # wrap_future forwards cancellation on a later event-loop iteration. Cancel here
-            # to release a queued slot synchronously; running work keeps its slot until done.
-            concurrent_future.cancel()
+            # Taken out of the queue here rather than when a worker reaches it, so its slot
+            # and its password go at once. A task the pool already runs is not in the queue,
+            # and the cancel below cannot stop it: it keeps its slot until Argon2 ends.
+            with self._lock:
+                try:
+                    self._waiting.remove(task)
+                except ValueError:
+                    pass
+            task.future.cancel()
             raise
 
-    def _release_slot(self) -> None:
+    def _start(self, task: _HashTask[Any]) -> None:
+        """Hand a task to the pool; called outside the lock, as the pool may call back at once."""
+
+        # Claims the task, unless its caller cancelled it between leaving the queue and here
+        if not task.future.set_running_or_notify_cancel():
+            self._start_next()
+            return
+        try:
+            pool_future = self._executor.submit(task.operation)
+        except BaseException as err:
+            # The slot goes to the next task, then the caller gets the error, as in _finish
+            try:
+                self._start_next()
+            finally:
+                task.future.set_exception(err)
+            return
+        # A completed future invokes this immediately, so registration must be outside the lock.
+        pool_future.add_done_callback(partial(self._finish, task))
+
+    def _finish(self, task: _HashTask[Any], pool_future: Future[Any]) -> None:
+        # Runs in the worker. The slot passes on before the caller hears back: a caller that
+        # hashes again at once must find it free, not get AuthServiceBusy from its own last
+        # call. The caller hears back whatever happens there, or it would wait for good.
+        try:
+            self._start_next()
+        finally:
+            error = pool_future.exception()
+            if error is not None:
+                task.future.set_exception(error)
+            else:
+                task.future.set_result(pool_future.result())
+
+    def _start_next(self) -> None:
+        """Pass a freed worker to the oldest waiting task, or give the slot up."""
+
         with self._lock:
-            self._pending_count -= 1
+            if not self._waiting:
+                self._running_count -= 1
+                return
+            task = self._waiting.popleft()
+        self._start(task)
 
     def _hash_password(self, password: str) -> str:
         return self._backend.hash(password)
@@ -252,4 +322,14 @@ class Argon2Hasher:
             return False
 
     def shutdown(self) -> None:
+        """Fail the waiting calls with RuntimeError and wait for the running ones."""
+
+        with self._lock:
+            self._shut_down = True
+            waiting = list(self._waiting)
+            self._waiting.clear()
+        for task in waiting:
+            # Skipped for a task its caller cancelled meanwhile
+            if task.future.set_running_or_notify_cancel():
+                task.future.set_exception(RuntimeError(_SHUT_DOWN_MESSAGE))
         self._executor.shutdown(wait=True)
