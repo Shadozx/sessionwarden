@@ -156,10 +156,10 @@ class Argon2Hasher:
 
     At most concurrency calls run, one per worker of the pool; up to max_queue more wait in
     the hasher's own queue, oldest first, and any beyond raise AuthServiceBusy. A call
-    cancelled while it waits leaves the queue at once, its password with it, and frees its
-    slot; one cancelled while Argon2 runs keeps its slot until the hash ends, as Argon2
-    cannot be stopped. The pool never gets a call before a worker is free for it, so a stream
-    of dropped requests leaves nothing behind in it.
+    dropped while it waits, cancelled or closed, leaves the queue at once, its password with
+    it, and frees its slot; one cancelled while Argon2 runs keeps its slot until the hash
+    ends, as Argon2 cannot be stopped. The pool never gets a call before a worker is free for
+    it, so a stream of dropped requests leaves nothing behind in it.
     """
 
     def __init__(
@@ -256,10 +256,13 @@ class Argon2Hasher:
             self._start(task)
         try:
             return await asyncio.wrap_future(task.future)
-        except asyncio.CancelledError:
+        except BaseException:
             # Taken out of the queue here rather than when a worker reaches it, so its slot
-            # and its password go at once. A task the pool already runs is not in the queue,
-            # and the cancel below cannot stop it: it keeps its slot until Argon2 ends.
+            # and its password go at once: on cancellation, and on any other way out, such as
+            # the GeneratorExit of a waiting coroutine closed at shutdown. A task the pool
+            # already runs is not in the queue, and the cancel below cannot stop it: it keeps
+            # its slot until Argon2 ends. A finished task is in neither, and the cancel is a
+            # no-op for it.
             with self._lock:
                 try:
                     self._waiting.remove(task)

@@ -717,6 +717,36 @@ class TestArgon2Hasher:
             assert backend.passwords == [TEST_PASSWORD, replacement_password]
             assert backend.max_active == concurrency
 
+        # A coroutine still waiting when its event loop is torn down is closed, not cancelled
+        async def test_run_closed_waiting_request_releases_hash_slot(self, hasher_factory):
+            concurrency = 1
+            max_queue = 1
+            closed_password = "closed-password"
+            replacement_password = "replacement-password"
+            backend = BlockingPasswordBackend(concurrency)
+            hasher = hasher_factory(concurrency=concurrency, max_queue=max_queue, backend=backend)
+            running = asyncio.create_task(hasher.hash(TEST_PASSWORD))
+            replacement = None
+            queued = hasher.hash(closed_password)
+            try:
+                await wait_for_workers(backend)
+                queued.send(None)
+                queued.close()
+
+                assert hasher._running_count == concurrency
+                assert not hasher._waiting
+                replacement = asyncio.create_task(hasher.hash(replacement_password))
+                await asyncio.sleep(0)
+                assert not replacement.done()
+            finally:
+                backend.release.set()
+                await running
+                if replacement is not None:
+                    assert await replacement == TEST_PASSWORD_HASH
+
+            assert backend.passwords == [TEST_PASSWORD, replacement_password]
+            assert backend.max_active == concurrency
+
         async def test_run_completed_future_releases_hash_slot_without_deadlock(
             self, hasher_factory, mocker: MockerFixture
         ):
