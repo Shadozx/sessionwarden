@@ -22,6 +22,39 @@ version.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Changed
+
+- `AuthConfig` refuses a `session_idle_ttl` under one second (`MIN_SESSION_IDLE_TTL`, exported
+  from `sessionwarden`). With a shorter one, access tokens expired as they were issued and no
+  session could be refreshed, so no working configuration is turned down.
+
+### Fixed
+
+- `Argon2Hasher` takes a waiting hash out of its queue however its caller goes away. Before,
+  only a cancelled call left at once; a coroutine closed while it waited, as at shutdown, kept
+  its place and its password until a worker reached it.
+
+### Documentation
+
+- The README advises clients to refresh when a request gets 401 or once `exp` has passed, not a
+  fixed time before it: near the end of a session, access tokens get shorter.
+- The README notes that a login against a stored hash that cannot be parsed needs a place in
+  the hasher queue for its dummy check, and fails with `AuthServiceBusy` when the queue is full.
+
+### Migration
+
+None: the schema of 0.1.0 stands.
+
+### Sessions and passwords
+
+No change.
+
+### Log events
+
+No change.
+
 ## [0.2.0] - 2026-12-06
 
 ### Changed
@@ -167,6 +200,7 @@ CREATE TABLE user_sessions (
 CREATE INDEX ix_user_sessions_user_id ON user_sessions (user_id);
 ```
 
-[Unreleased]: https://github.com/Shadozx/sessionwarden/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Shadozx/sessionwarden/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Shadozx/sessionwarden/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Shadozx/sessionwarden/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Shadozx/sessionwarden/releases/tag/v0.1.0
