@@ -216,8 +216,19 @@ async def get_auth_context(
     if credentials is None:
         raise AuthenticationException("Authorization header missing")
     user, user_session = await auth.resolve_access_token(credentials.credentials)
-    return AuthContext(user=user, user_session=user_session)
+    return AuthContext(
+        user_id=user.id, session_id=user_session.id, user=user, user_session=user_session
+    )
 ```
+
+The keys are copied as plain values for a reason. A method that writes rolls the database
+session back when it fails, and a rollback expires every object loaded in it, the `User` and
+`UserSession` of the context included. An async session cannot load an expired field on
+access, so reading `context.user.id` after, say, `CurrentPasswordIncorrect` raises
+`MissingGreenlet` and turns a 400 into a 500. After a call that may fail, the endpoint and the
+exception handlers read `context.user_id` and `context.session_id`; the objects serve before it.
+The same plain values, not the objects, go into the log context: `User` holds the password hash
+and `UserSession` the refresh token hashes.
 
 ### Errors
 
@@ -240,25 +251,26 @@ its own, in one exception handler, so endpoints need no `try`/`except`:
 All of them derive from `AuthError`. `ValueError` is not among them: it means the application
 called the library wrongly, not that a client sent something wrong. `AuthConfig` and
 `build_auth_service` raise it at startup, `get_user_sessions` for a `limit` or `offset` out of
-range, and `ensure_email_available` for an address the registration schema should have turned
-down. An exception handler for `AuthError` leaves it to the application's handler for
-unexpected errors.
+range, `ensure_email_available` for an address the registration schema should have turned
+down, and the methods that write for a session holding uncommitted changes (see
+[Transactions](#transactions)). An exception handler for `AuthError` leaves it to the
+application's handler for unexpected errors.
 
 ### Password change, sessions, registration
 
 ```python
 await auth.change_password(
-    user.id, current_password=data.current_password, new_password=data.new_password
+    context.user_id, current_password=data.current_password, new_password=data.new_password
 )
 
 # Active sessions, for a "where you are signed in" screen; the application marks the current one
-page = await auth.get_user_sessions(user.id, limit=limit, offset=offset)
-items = [to_response(s, is_current=s.id == context.user_session.id) for s in page.items]
+page = await auth.get_user_sessions(context.user_id, limit=limit, offset=offset)
+items = [to_response(s, is_current=s.id == context.session_id) for s in page.items]
 
-await auth.revoke_session(user.id, session_id)
-await auth.revoke_other_sessions(user.id, current_session_id=context.user_session.id)
+await auth.revoke_session(context.user_id, session_id)
+await auth.revoke_other_sessions(context.user_id, current_session_id=context.session_id)
 # Every session, the current one included: "sign out everywhere", or a blocked account
-await auth.revoke_all_sessions(user.id)
+await auth.revoke_all_sessions(context.user_id)
 ```
 
 A password change revokes every session of the user, the current one included.
@@ -390,9 +402,16 @@ The library works as described only where each of these holds:
 The service owns the transaction of the database session it is given: it commits it, in some
 methods more than once, and rolls it back when a method fails. `start_session` alone is the other
 way round: it adds the session to the application's transaction and leaves the commit to the
-application (see "Other ways of signing in"). So when the application calls any other method, the session must hold no uncommitted changes of the application's own; anything the
-application writes, such as a counter of failed logins, goes after the call or in a session of
-its own.
+application (see "Other ways of signing in"). So when the application calls any other method,
+the session must hold no uncommitted changes of the application's own; anything the application
+writes, such as a counter of failed logins, goes after the call or in a session of its own.
+
+The methods that write or lock rows check this and raise `ValueError` for a session holding an
+object it has added, deleted or changed and not yet flushed. The check catches the common
+mistake, not every one: it sees only what the session still has to flush. A change already
+flushed (`await db_session.flush()`) and one made with a Core statement
+(`db_session.execute(update(...))`) are in the transaction unseen, and the service commits them
+with its own, or rolls them back when it fails.
 
 | Method | Database work |
 |---|---|
@@ -584,12 +603,24 @@ logs:
   into the log events, so an email address or a phone number makes a poor key.
 - **The user agent is the client's text.** A screen of sessions shows it escaped, like any
   other input.
-- **Tracebacks without local variables.** The frames of the service hold plain passwords and
-  live refresh tokens. structlog's `ExceptionDictTransformer` and rich tracebacks show locals by
-  default, so they get `show_locals=False`; Sentry gets local variables turned off, or at least
-  `current_password`, `new_password` and `refresh_token` in its scrubber.
+- **Nothing that records errors keeps local variables or request bodies.** The frames of the
+  service hold plain passwords and live refresh tokens, and the body of a login or a password
+  change holds the password. Whatever records an error with its context has to leave both out:
+  - log formatters that render tracebacks: structlog's `ExceptionDictTransformer` and rich
+    tracebacks get `show_locals=False`;
+  - error trackers and APM agents (Sentry, Rollbar, Bugsnag, Datadog, New Relic and the like),
+    many of which attach local variables or the request body by default: both turned off in
+    their settings, in Sentry `include_local_variables=False` and
+    `max_request_body_size="never"`;
+  - anything added later that captures frames or requests, checked for the same two settings.
+
+  A scrubber with a list of names is no substitute: the secrets sit under many names
+  (`password`, `new_password`, `normalized_password`, `secret`, the arguments of a decorator),
+  and a list misses whatever it does not name yet.
 - **No tokens in the logs.** The application and its proxies do not log the `Authorization`
-  header or request bodies with passwords and tokens.
+  header or request bodies with passwords and tokens. The log context carries the user and
+  session keys, not the models: `User` holds the password hash, `UserSession` the refresh token
+  hashes.
 - **Notifications.** The library sends no mail: telling a user about a new login or a password
   change is the application's, after the call returns.
 - **Sessions of users who never log in again** stay in the table until the application deletes
