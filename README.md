@@ -326,8 +326,9 @@ The shortest password is the application's own `AuthConfig.min_password_length`,
 than `MIN_PASSWORD_LENGTH_FLOOR` (15).
 
 The limits of `AuthConfig` are public too, so the application's own settings can check them and
-point an error at the setting: `MIN_ACCESS_TOKEN_TTL` (1 second) for `access_token_ttl` and
-`MAX_REFRESH_REUSE_GRACE` (5 minutes) for `refresh_reuse_grace`.
+point an error at the setting: `MIN_ACCESS_TOKEN_TTL` (1 second) for `access_token_ttl`,
+`MIN_SESSION_IDLE_TTL` (1 second) for `session_idle_ttl` and `MAX_REFRESH_REUSE_GRACE`
+(5 minutes) for `refresh_reuse_grace`.
 
 ## Schema
 
@@ -496,7 +497,9 @@ being normalized, so a huge request body never holds up the event loop.
   long as a wrong password.
 - A stored hash that cannot be parsed makes the login fail as a wrong password would, with
   `InvalidCredentials`, and logs `password_hash_invalid`. That event carries no user: the
-  `user_authenticate_failed` next to it does.
+  `user_authenticate_failed` next to it does. The login still spends the time of a check
+  against the random hash, which takes a slot of its own: when the queue is full by then, the
+  login fails with `AuthServiceBusy`, as any other login would.
 
 ## Sessions and refresh tokens
 
@@ -504,8 +507,8 @@ Each login, by password or through `start_session`, creates a session row; its i
 of both tokens.
 
 - **Access token:** a JWT signed with `secret_key`, valid for `access_token_ttl` (15 minutes by
-  default). `resolve_access_token` checks the session on every request, so a revoked session
-  stops its access tokens at once, not when they expire.
+  default) and never past the end of its session. `resolve_access_token` checks the session on
+  every request, so a revoked session stops its access tokens at once, not when they expire.
 - **Refresh token:** `sid.secret.signature`, signed with `refresh_hmac_key`. Every `refresh`
   rotates it: the old token becomes the previous one and a new one is issued.
 - **Lifetime:** a session expires `session_idle_ttl` (30 days) after its last refresh, and never
@@ -532,6 +535,11 @@ refresh token, and parallel requests wait for its refresh instead of starting th
 refresh gets no response, it retries at once with the same token, inside the grace window. A
 longer grace forgives slower retries but also gives a thief with the previous token longer to
 use it unnoticed.
+
+A client refreshes when a request gets 401 or once the access token's `exp` has passed, not a
+fixed time before it. In the last `access_token_ttl` of a session's `session_max_ttl`, refreshed
+access tokens end with the session and so get shorter; a client that refreshes, say, a minute
+before `exp` would refresh on every request in the session's last minute.
 
 ## Security model
 
